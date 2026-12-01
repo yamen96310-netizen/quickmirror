@@ -5,6 +5,11 @@ using System.Text.RegularExpressions;
 
 namespace QuickMirror.Services;
 
+public record RemoteItem(string Name, bool IsDir)
+{
+    public string Display => (IsDir ? "📁  " : "📄  ") + Name;
+}
+
 public class AdbService
 {
     public static readonly string ToolsDir = Path.Combine(AppContext.BaseDirectory, "tools", "scrcpy");
@@ -12,15 +17,23 @@ public class AdbService
     public string ScrcpyPath => Path.Combine(ToolsDir, "scrcpy.exe");
     public bool ToolsPresent => File.Exists(AdbPath) && File.Exists(ScrcpyPath);
 
-    public async Task<string> RunAsync(string args, int timeoutMs = 15000)
+    // ---------- process helpers ----------
+    public Task<string> RunAsync(string args, int timeoutMs = 15000)
+        => RunCoreAsync(psi => psi.Arguments = args, timeoutMs);
+
+    public Task<string> RunArgsAsync(IEnumerable<string> args, int timeoutMs = 15000)
+        => RunCoreAsync(psi => { foreach (var a in args) psi.ArgumentList.Add(a); }, timeoutMs);
+
+    private async Task<string> RunCoreAsync(Action<ProcessStartInfo> configure, int timeoutMs)
     {
-        var psi = new ProcessStartInfo(AdbPath, args)
+        var psi = new ProcessStartInfo(AdbPath)
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        configure(psi);
         using var p = Process.Start(psi)!;
         var outTask = p.StandardOutput.ReadToEndAsync();
         var errTask = p.StandardError.ReadToEndAsync();
@@ -30,8 +43,12 @@ public class AdbService
         return await outTask + await errTask;
     }
 
+    private static string LastLine(string text)
+        => text.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).LastOrDefault() ?? "";
+
     public Task StartServerAsync() => RunAsync("start-server", 20000);
 
+    // ---------- devices ----------
     public async Task<List<Device>> ListDevicesAsync()
     {
         var text = await RunAsync("devices -l");
@@ -46,7 +63,24 @@ public class AdbService
         return list;
     }
 
-    /// <summary>USB device -> Wi-Fi: tcpip 5555, read IP, connect. Returns endpoint or null.</summary>
+    /// <summary>
+    /// Restores known phones without scanning again: pairing is remembered by the phone,
+    /// only the Wireless-debugging port changes, so we look it up via mDNS.
+    /// </summary>
+    public async Task RestoreAsync()
+    {
+        await RunAsync("reconnect offline", 8000);
+
+        var endpoints = new HashSet<string>(SavedDevices.Load());
+        var svc = await RunAsync("mdns services", 8000);
+        foreach (var line in svc.Split('\n'))
+        {
+            var p = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (p.Length >= 3 && p[1].Contains("_adb-tls-connect")) endpoints.Add(p[2].Trim());
+        }
+        await Task.WhenAll(endpoints.Select(ConnectAsync));
+    }
+
     public async Task<string?> SwitchToWifiAsync(string serial)
     {
         var route = await RunAsync($"-s {serial} shell ip route");
@@ -64,7 +98,6 @@ public class AdbService
     public async Task<bool> ConnectAsync(string endpoint)
         => (await RunAsync($"connect {endpoint}", 6000)).Contains("connected");
 
-    /// <summary>Waits for the phone to show up after scanning the QR code, then pairs and connects.</summary>
     public async Task<string?> PairByQrAsync(string name, string password, CancellationToken ct)
     {
         string? pairEndpoint = null;
@@ -105,6 +138,38 @@ public class AdbService
         }
         return null;
     }
+
+    // ---------- file transfer (same connection: USB or Wi-Fi) ----------
+    public async Task<List<RemoteItem>> ListDirAsync(string serial, string path)
+    {
+        var cmd = "ls -1 -p '" + path.Replace("'", "'\\''") + "'";
+        var text = await RunArgsAsync(new[] { "-s", serial, "shell", cmd });
+        var items = new List<RemoteItem>();
+        foreach (var raw in text.Split('\n'))
+        {
+            var line = raw.Trim('\r');
+            if (line.Length == 0 || line.StartsWith("ls:") || line.StartsWith("error:")) continue;
+            var dir = line.EndsWith('/');
+            items.Add(new RemoteItem(dir ? line[..^1] : line, dir));
+        }
+        return items.OrderByDescending(i => i.IsDir)
+                    .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    public async Task<string> PushAsync(string serial, IEnumerable<string> localPaths, string remoteDir)
+    {
+        var last = "";
+        foreach (var p in localPaths)
+        {
+            var res = await RunArgsAsync(
+                new[] { "-s", serial, "push", p, remoteDir.TrimEnd('/') + "/" }, 3_600_000);
+            last = LastLine(res);
+        }
+        return last;
+    }
+
+    public async Task<string> PullAsync(string serial, string remotePath, string localDir)
+        => LastLine(await RunArgsAsync(new[] { "-s", serial, "pull", remotePath, localDir }, 3_600_000));
 }
 
 /// <summary>Remembers Wi-Fi endpoints in %AppData%\QuickMirror\devices.json.</summary>

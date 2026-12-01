@@ -3,6 +3,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using QRCoder;
 using QuickMirror.Services;
@@ -30,40 +31,23 @@ public partial class MainWindow : Window
     {
         if (!_adb.ToolsPresent)
         {
-            Status("adb/scrcpy not found. Run: pwsh third_party/get-tools.ps1 windows/tools");
+            Status("adb/scrcpy not found. Run: powershell -File third_party\\get-tools.ps1 windows\\tools");
             return;
         }
         Status("Starting adb...");
         await _adb.StartServerAsync();
-        Status("Plug in your phone, or click Pair by QR.");
-
-        // Reconnect saved Wi-Fi devices in the background
-        foreach (var ep in SavedDevices.Load())
-            _ = _adb.ConnectAsync(ep);
-
+        Status("Restoring known phones...");
+        _ = _adb.RestoreAsync();
         await PollLoopAsync();
     }
 
-    // Polls `adb devices -l` every 2 s (simple and reliable).
     private async Task PollLoopAsync()
     {
         while (!_cts.IsCancellationRequested)
         {
             try
             {
-                var list = await _adb.ListDevicesAsync();
-                var snap = string.Join("|", list.Select(d => d.Serial + d.State));
-                if (snap != _lastSnapshot)
-                {
-                    _lastSnapshot = snap;
-                    var selected = (DeviceList.SelectedItem as Device)?.Serial;
-                    _devices.Clear();
-                    foreach (var d in list) _devices.Add(d);
-                    DeviceList.SelectedItem = _devices.FirstOrDefault(d => d.Serial == selected)
-                                              ?? _devices.FirstOrDefault(d => d.IsReady);
-                    if (list.Any(d => d.State == "unauthorized"))
-                        Status("Look at your phone and tap Allow on the USB debugging prompt.");
-                }
+                await UpdateListAsync(false);
                 await Task.Delay(2000, _cts.Token);
             }
             catch (OperationCanceledException) { break; }
@@ -71,27 +55,69 @@ public partial class MainWindow : Window
         }
     }
 
-    private Device? Selected()
+    private async Task UpdateListAsync(bool force)
     {
-        if (DeviceList.SelectedItem is Device d) return d;
-        Status("Select a phone first.");
-        return null;
+        var list = await _adb.ListDevicesAsync();
+        var snap = string.Join("|", list.Select(d => d.Serial + d.State));
+        if (!force && snap == _lastSnapshot) return;
+        _lastSnapshot = snap;
+
+        var selected = (DeviceList.SelectedItem as Device)?.Serial;
+        _devices.Clear();
+        foreach (var d in list) _devices.Add(d);
+        DeviceList.SelectedItem = _devices.FirstOrDefault(d => d.Serial == selected)
+                                  ?? _devices.FirstOrDefault(d => d.IsReady);
+        if (list.Any(d => d.State == "unauthorized"))
+            Status("Look at your phone and tap Allow on the USB debugging prompt.");
+    }
+
+    private async void Refresh_Click(object sender, RoutedEventArgs e)
+    {
+        RefreshBtn.IsEnabled = false;
+        Status("Restoring devices...");
+        await _adb.RestoreAsync();
+        await UpdateListAsync(true);
+        Status(_devices.Count == 0
+            ? "No phone found. Turn on Wireless debugging on the phone (same Wi-Fi), or plug in USB."
+            : $"Found {_devices.Count} device(s).");
+        RefreshBtn.IsEnabled = true;
+    }
+
+    private Device? Selected(bool needReady = false)
+    {
+        if (DeviceList.SelectedItem is not Device d) { Status("Select a phone first."); return null; }
+        if (needReady && !d.IsReady) { Status("Phone not ready: " + d.State); return null; }
+        return d;
     }
 
     private void Mirror_Click(object sender, RoutedEventArgs e)
     {
-        if (Selected() is not { } d) return;
-        if (!d.IsReady) { Status("Phone not ready: " + d.State); return; }
+        if (Selected(true) is not { } d) return;
         _scrcpy.Start(d, new MirrorOptions(
             StayAwake.IsChecked == true, ScreenOff.IsChecked == true, LowQuality.IsChecked == true));
         Status($"Mirroring {d.Model}...");
     }
 
+    private void Files_Click(object sender, RoutedEventArgs e)
+    {
+        if (Selected(true) is not { } d) return;
+        new FilesWindow(_adb, d) { Owner = this }.Show();
+    }
+
+    private async void Window_Drop(object sender, DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+        if (Selected(true) is not { } d) return;
+        var files = (string[])e.Data.GetData(DataFormats.FileDrop)!;
+        Status($"Sending {files.Length} item(s) to Download...");
+        var r = await _adb.PushAsync(d.Serial, files, "/sdcard/Download");
+        Status("Sent to the phone's Download folder. " + r);
+    }
+
     private async void Wifi_Click(object sender, RoutedEventArgs e)
     {
-        if (Selected() is not { } d) return;
+        if (Selected(true) is not { } d) return;
         if (d.IsWifi) { Status("Already on Wi-Fi."); return; }
-        if (!d.IsReady) { Status("Phone not ready: " + d.State); return; }
         Status("Switching to Wi-Fi...");
         var ep = await _adb.SwitchToWifiAsync(d.Serial);
         Status(ep == null
@@ -117,7 +143,8 @@ public partial class MainWindow : Window
 
         var win = new Window
         {
-            Title = "Pair by QR", Width = 380, Height = 460, Owner = this,
+            Title = "Pair by QR", Width = 380, Height = 470, Owner = this,
+            Background = (Brush)FindResource("Bg"), Foreground = (Brush)FindResource("Fg"),
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Content = new StackPanel
             {
@@ -125,7 +152,8 @@ public partial class MainWindow : Window
                 Children =
                 {
                     new TextBlock { Text = "On the phone: Developer options > Wireless debugging > Pair device with QR code, then scan:", TextWrapping = TextWrapping.Wrap },
-                    new Image { Source = bmp, Width = 300, Height = 300, Margin = new Thickness(0, 12, 0, 0) }
+                    new Border { Background = Brushes.White, Padding = new Thickness(8), Margin = new Thickness(0, 12, 0, 0),
+                                 Child = new Image { Source = bmp, Width = 280, Height = 280 } }
                 }
             }
         };
@@ -138,7 +166,7 @@ public partial class MainWindow : Window
 
         var ep = await _adb.PairByQrAsync(name, password, cts.Token);
         if (win.IsLoaded) win.Close();
-        Status(ep == null ? "Pairing failed or timed out." : $"Paired and connected ({ep}).");
+        Status(ep == null ? "Pairing failed or timed out." : $"Paired and connected ({ep}). Next time just click Refresh.");
     }
 
     private void Status(string s) => StatusText.Text = s;
