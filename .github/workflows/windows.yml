@@ -1,0 +1,27 @@
+name: windows
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 8.0.x }
+      - name: Publish
+        run: dotnet publish windows/QuickMirror.csproj -c Release -r win-x64 --self-contained true -o out
+      - name: Fetch adb + scrcpy
+        run: pwsh third_party/get-tools.ps1 out
+      - name: Zip
+        run: Compress-Archive -Path out/* -DestinationPath QuickMirror-win.zip
+      - uses: actions/upload-artifact@v4
+        with: { name: QuickMirror-win, path: QuickMirror-win.zip }
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with: { files: QuickMirror-win.zip }

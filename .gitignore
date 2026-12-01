@@ -1,0 +1,12 @@
+bin/
+obj/
+.vs/
+*.user
+windows/tools/
+out/
+.gradle/
+build/
+local.properties
+.idea/
+*.apk
+*.zip
