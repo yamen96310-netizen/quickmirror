@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.IO;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -139,6 +141,76 @@ public class AdbService
             await Task.Delay(1500);
         }
         return null;
+    }
+
+    // ---------- phone on this PC's hotspot (works even when mDNS discovery is blocked) ----------
+    private const string HotspotGateway = "192.168.137.1";
+
+    /// <summary>True while this PC is hosting the Windows hotspot (it owns 192.168.137.1).</summary>
+    public static bool HotspotActive() =>
+        NetworkInterface.GetAllNetworkInterfaces().Any(n =>
+            n.OperationalStatus == OperationalStatus.Up &&
+            n.GetIPProperties().UnicastAddresses.Any(a => a.Address.ToString() == HotspotGateway));
+
+    /// <summary>
+    /// Finds phones on the hotspot, looks for their Wireless-debugging port (random, so scanned) and
+    /// runs "adb connect". Returns the endpoint, or null if nothing was found.
+    /// </summary>
+    public async Task<string?> FindPhoneOnHotspotAsync(CancellationToken ct)
+    {
+        if (!HotspotActive()) return null;
+        foreach (var ip in await HotspotClientsAsync(ct))
+        {
+            foreach (var port in await OpenPortsAsync(ip, 32768, 61000, ct))
+            {
+                var endpoint = $"{ip}:{port}";
+                if (await ConnectAsync(endpoint)) return endpoint;
+            }
+        }
+        return null;
+    }
+
+    private static async Task<List<string>> HotspotClientsAsync(CancellationToken ct)
+    {
+        // Ping everything once so Windows learns who is on the hotspot, then read the ARP table.
+        using var gate = new SemaphoreSlim(64);
+        await Task.WhenAll(Enumerable.Range(2, 253).Select(async i =>
+        {
+            await gate.WaitAsync(ct);
+            try { using var ping = new Ping(); await ping.SendPingAsync($"192.168.137.{i}", 300); }
+            catch { }
+            finally { gate.Release(); }
+        }));
+
+        var psi = new ProcessStartInfo("arp", $"-a -N {HotspotGateway}")
+        { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
+        using var p = Process.Start(psi)!;
+        var text = await p.StandardOutput.ReadToEndAsync(ct);
+        return Regex.Matches(text, @"(192\.168\.137\.\d+)\s+([0-9a-f]{2}-){5}[0-9a-f]{2}\s+dynamic", RegexOptions.IgnoreCase)
+            .Select(m => m.Groups[1].Value)
+            .Where(ip => ip != HotspotGateway && !ip.EndsWith(".255"))
+            .Distinct().ToList();
+    }
+
+    private static async Task<List<int>> OpenPortsAsync(string ip, int from, int to, CancellationToken ct)
+    {
+        var open = new System.Collections.Concurrent.ConcurrentBag<int>();
+        using var gate = new SemaphoreSlim(600);
+        await Task.WhenAll(Enumerable.Range(from, to - from + 1).Select(async port =>
+        {
+            await gate.WaitAsync(ct);
+            try
+            {
+                using var client = new TcpClient();
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(300);
+                await client.ConnectAsync(ip, port, timeout.Token);
+                open.Add(port);
+            }
+            catch { }
+            finally { gate.Release(); }
+        }));
+        return open.OrderBy(x => x).ToList();
     }
 
     // ---------- trust (PIN) and permissions ----------

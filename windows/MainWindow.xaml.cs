@@ -121,6 +121,12 @@ public partial class MainWindow : Window
         Status("Restoring devices...");
         await _adb.RestoreAsync();
         await UpdateListAsync(true);
+        if (_devices.Count == 0 && AdbService.HotspotActive())
+        {
+            Status("Searching for the phone on the hotspot...");
+            try { await _adb.FindPhoneOnHotspotAsync(_cts.Token); } catch { }
+            await UpdateListAsync(true);
+        }
         Status(_devices.Count == 0
             ? "No phone found. Turn on Wireless debugging on the phone (same Wi-Fi), or plug in USB."
             : $"Found {_devices.Count} device(s).");

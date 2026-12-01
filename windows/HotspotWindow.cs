@@ -113,24 +113,33 @@ public class HotspotWindow : Window
             : "The hotspot was left on (it was started outside QuickMirror, or stopping was not approved). Turn it off in Windows settings.";
     }
 
-    /// <summary>Keeps looking for the phone (Wireless debugging, found over mDNS) for up to 5 minutes.</summary>
+    /// <summary>Keeps looking for the phone (mDNS first, then a port scan) for up to 5 minutes.</summary>
     private async Task WaitForPhoneAsync(CancellationToken ct)
     {
-        for (int i = 0; i < 60 && !ct.IsCancellationRequested; i++)
+        for (int i = 0; i < 40 && !ct.IsCancellationRequested; i++)
         {
-            try { await Task.Delay(5000, ct); } catch { return; }
-            try { await _adb.RestoreAsync(); } catch { }
-            List<Device> list;
-            try { list = await _adb.ListDevicesAsync(); } catch { continue; }
-            if (list.Any(d => d.IsReady && (d.Serial.Contains(':') || d.Serial.Contains("_adb-tls"))))
+            try { await Task.Delay(4000, ct); } catch { return; }
+            try
             {
-                _status.Text = "Phone connected over the hotspot. Close this window, select it, and click Trust phone if you haven't yet.";
-                return;
+                if (await PhoneConnectedAsync() ) { Done(); return; }
+                await _adb.RestoreAsync();
+                if (await PhoneConnectedAsync()) { Done(); return; }
+                _status.Text = "Searching for the phone on the hotspot...";
+                await _adb.FindPhoneOnHotspotAsync(ct);
+                if (await PhoneConnectedAsync()) { Done(); return; }
             }
+            catch (OperationCanceledException) { return; }
+            catch { }
         }
         if (!ct.IsCancellationRequested)
-            _status.Text = "No phone found yet. Make sure it joined the hotspot and Wireless debugging is on, then click Refresh in the main window.";
+            _status.Text = "No phone found yet. Make sure it joined the hotspot, Wireless debugging is on, and you tapped Allow on the phone. Then click Refresh in the main window.";
     }
+
+    private void Done() => _status.Text =
+        "Phone connected over the hotspot. Close this window, select it, and click Trust phone if you haven't yet.";
+
+    private async Task<bool> PhoneConnectedAsync()
+        => (await _adb.ListDevicesAsync()).Any(d => d.IsReady && (d.Serial.Contains(':') || d.Serial.Contains("_adb-tls")));
 
     private static BitmapImage MakeQr(string payload)
     {
