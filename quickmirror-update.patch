@@ -1,0 +1,908 @@
+diff --git a/README.md b/README.md
+index 25ea559..7972708 100644
+--- a/README.md
++++ b/README.md
+@@ -13,6 +13,21 @@ Windows app (WPF, .NET 8) + tiny Android helper app. Uses adb and scrcpy (Apache
+ 
+ Saved Wi-Fi devices reconnect automatically at startup.
+ 
++## Connect through this PC's hotspot (no cable, no router)
++Click **PC hotspot > Start PC hotspot**, then scan the QR with the phone camera to join it.
++QuickMirror keeps looking for the phone and connects. After a Wi-Fi change the phone app turns
++Wireless debugging back on by itself (after the one-time **Trust phone** step below).
++Needs a Wi-Fi adapter that can host a hotspot, and this PC online (Ethernet is best).
++First time with a phone: **Pair by QR**, then **Trust phone**.
++
++## Trusted phones (PIN)
++1. In the phone app tap **Set / change PIN**.
++2. In the PC app select the phone and click **Trust phone**, enter the PIN.
++Only trusted phones can be mirrored, get files, or switch to Wi-Fi. Unknown phones show "NOT TRUSTED".
++Trusting also grants the phone app permission to turn Wireless debugging back on after a Wi-Fi change.
++Xiaomi/HyperOS: turn on Developer options > **USB debugging (Security settings)** first, and allow
++QuickMirror to autostart and run without battery restrictions.
++
+ ## Build locally
+ Windows (Visual Studio 2022 or `dotnet` SDK 8 on Win11):
+ ```
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index f53b1c4..af0e037 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -1,6 +1,11 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:tools="http://schemas.android.com/tools">
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
++    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
++    <!-- Granted once by the PC app over USB: pm grant com.quickmirror android.permission.WRITE_SECURE_SETTINGS -->
++    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
++        tools:ignore="ProtectedPermissions" />
+     <application
+         android:label="QuickMirror"
+         android:allowBackup="false"
+@@ -11,5 +16,18 @@
+                 <category android:name="android.intent.category.LAUNCHER" />
+             </intent-filter>
+         </activity>
++
++        <provider
++            android:name=".PinProvider"
++            android:authorities="com.quickmirror.pin"
++            android:exported="true" />
++
++        <receiver android:name=".WifiReceiver" android:exported="false" />
++        <receiver android:name=".BootReceiver" android:exported="false">
++            <intent-filter>
++                <action android:name="android.intent.action.BOOT_COMPLETED" />
++                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
++            </intent-filter>
++        </receiver>
+     </application>
+ </manifest>
+diff --git a/android/app/src/main/java/com/quickmirror/MainActivity.kt b/android/app/src/main/java/com/quickmirror/MainActivity.kt
+index 62812af..3e9759a 100644
+--- a/android/app/src/main/java/com/quickmirror/MainActivity.kt
++++ b/android/app/src/main/java/com/quickmirror/MainActivity.kt
+@@ -1,14 +1,18 @@
+ package com.quickmirror
+ 
+ import android.app.Activity
++import android.app.AlertDialog
+ import android.content.ClipData
+ import android.content.ClipboardManager
+ import android.content.Intent
+ import android.net.ConnectivityManager
+ import android.os.Bundle
+ import android.provider.Settings
++import android.text.InputFilter
++import android.text.InputType
+ import android.view.Gravity
+ import android.widget.Button
++import android.widget.EditText
+ import android.widget.LinearLayout
+ import android.widget.TextView
+ import android.widget.Toast
+@@ -44,6 +48,7 @@ class MainActivity : Activity() {
+                 toast("Copied $ip")
+             }
+         })
++        root.addView(button("Set / change PIN") { pinDialog() })
+         root.addView(button("Refresh") { refresh() })
+ 
+         root.addView(TextView(this).apply {
+@@ -53,10 +58,12 @@ class MainActivity : Activity() {
+                 "1. Turn on USB debugging (Developer options).\n" +
+                 "2. USB: plug into the PC and tap Allow.\n" +
+                 "3. Wi-Fi: turn on Wireless debugging, then in the PC app click " +
+-                "\"Pair by QR\" and scan it from Wireless debugging > Pair device with QR code."
++                "\"Pair by QR\" and scan it from Wireless debugging > Pair device with QR code.\n" +
++                "4. Set a PIN here, then click \"Trust phone\" in the PC app and enter it."
+             gravity = Gravity.START
+         })
+         setContentView(root)
++        WifiWatcher.register(this)
+     }
+ 
+     override fun onResume() {
+@@ -70,7 +77,36 @@ class MainActivity : Activity() {
+         val usb = Settings.Global.getInt(contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
+         val wifi = Settings.Global.getInt(contentResolver, "adb_wifi_enabled", 0) == 1
+         status.text = "USB debugging: ${if (usb) "ON" else "off"}\n" +
+-            "Wireless debugging: ${if (wifi) "ON" else "off"}"
++            "Wireless debugging: ${if (wifi) "ON" else "off"}\n" +
++            "PIN: ${if (Pin.isSet(this)) "set" else "NOT SET"}\n" +
++            "Auto re-enable on Wi-Fi change: ${if (WifiWatcher.canToggle(this)) "ON" else "off (click Trust phone on the PC)"}"
++    }
++
++    private fun pinDialog() {
++        fun field(h: String) = EditText(this).apply {
++            hint = h
++            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
++            filters = arrayOf(InputFilter.LengthFilter(8))
++        }
++        val hadPin = Pin.isSet(this)
++        val oldPin = field("Current PIN")
++        val newPin = field("New PIN (4-8 digits)")
++        val box = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(dp(24), dp(8), dp(24), 0)
++            if (hadPin) addView(oldPin)
++            addView(newPin)
++        }
++        AlertDialog.Builder(this).setTitle("PIN").setView(box)
++            .setPositiveButton("Save") { _, _ ->
++                val n = newPin.text.toString()
++                when {
++                    n.length !in 4..8 -> toast("PIN must be 4-8 digits")
++                    hadPin && Pin.verify(this, oldPin.text.toString()) != "ok" -> toast("Wrong current PIN")
++                    else -> { Pin.set(this, n); toast("PIN saved"); refresh() }
++                }
++            }
++            .setNegativeButton("Cancel", null).show()
+     }
+ 
+     private fun wifiIp(): String? {
+diff --git a/android/app/src/main/java/com/quickmirror/Pin.kt b/android/app/src/main/java/com/quickmirror/Pin.kt
+new file mode 100644
+index 0000000..ec52b5e
+--- /dev/null
++++ b/android/app/src/main/java/com/quickmirror/Pin.kt
+@@ -0,0 +1,53 @@
++package com.quickmirror
++
++import android.content.Context
++import java.security.MessageDigest
++import java.security.SecureRandom
++
++/** PIN stored as salted hash. 5 wrong tries lock verification for 5 minutes. */
++object Pin {
++    private const val MAX_FAILS = 5
++    private const val LOCK_MS = 5 * 60_000L
++
++    private fun prefs(c: Context) = c.getSharedPreferences("pin", Context.MODE_PRIVATE)
++
++    fun isSet(c: Context) = prefs(c).contains("hash")
++
++    fun set(c: Context, pin: String) {
++        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
++        prefs(c).edit()
++            .putString("salt", salt.toHex())
++            .putString("hash", hash(salt, pin).toHex())
++            .putInt("fails", 0)
++            .putLong("lockUntil", 0)
++            .commit()
++    }
++
++    /** Returns "ok", "bad", "locked" or "notset". */
++    @Synchronized
++    fun verify(c: Context, pin: String): String {
++        val p = prefs(c)
++        val stored = p.getString("hash", null) ?: return "notset"
++        if (System.currentTimeMillis() < p.getLong("lockUntil", 0)) return "locked"
++        val salt = (p.getString("salt", "") ?: "").hexToBytes()
++        if (MessageDigest.isEqual(hash(salt, pin), stored.hexToBytes())) {
++            p.edit().putInt("fails", 0).commit()
++            return "ok"
++        }
++        val fails = p.getInt("fails", 0) + 1
++        val e = p.edit()
++        if (fails >= MAX_FAILS) {
++            e.putInt("fails", 0).putLong("lockUntil", System.currentTimeMillis() + LOCK_MS)
++        } else {
++            e.putInt("fails", fails)
++        }
++        e.commit()
++        return "bad"
++    }
++
++    private fun hash(salt: ByteArray, pin: String): ByteArray =
++        MessageDigest.getInstance("SHA-256").digest(salt + pin.toByteArray())
++
++    private fun ByteArray.toHex() = joinToString("") { "%02x".format(it) }
++    private fun String.hexToBytes() = chunked(2).map { it.toInt(16).toByte() }.toByteArray()
++}
+diff --git a/android/app/src/main/java/com/quickmirror/PinProvider.kt b/android/app/src/main/java/com/quickmirror/PinProvider.kt
+new file mode 100644
+index 0000000..52c537c
+--- /dev/null
++++ b/android/app/src/main/java/com/quickmirror/PinProvider.kt
+@@ -0,0 +1,39 @@
++package com.quickmirror
++
++import android.content.ContentProvider
++import android.content.ContentValues
++import android.database.Cursor
++import android.net.Uri
++import android.os.Binder
++import android.os.Bundle
++import android.os.Process
++
++/**
++ * Lets the PC app check the PIN over adb:
++ *   adb shell content call --uri content://com.quickmirror.pin --method verify --arg 1234
++ * Only the adb shell (uid 2000), root, or this app itself may call it.
++ */
++class PinProvider : ContentProvider() {
++    override fun onCreate() = true
++
++    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
++        val uid = Binder.getCallingUid()
++        if (uid != 2000 && uid != 0 && uid != Process.myUid()) return null
++        val c = context ?: return null
++        val out = Bundle()
++        when (method) {
++            "status" -> out.putString("result", if (Pin.isSet(c)) "set" else "notset")
++            "verify" -> out.putString("result", Pin.verify(c, arg ?: ""))
++            else -> return null
++        }
++        return out
++    }
++
++    override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
++                       selectionArgs: Array<out String>?, sortOrder: String?): Cursor? = null
++    override fun getType(uri: Uri): String? = null
++    override fun insert(uri: Uri, values: ContentValues?): Uri? = null
++    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
++    override fun update(uri: Uri, values: ContentValues?, selection: String?,
++                        selectionArgs: Array<out String>?) = 0
++}
+diff --git a/android/app/src/main/java/com/quickmirror/WifiWatcher.kt b/android/app/src/main/java/com/quickmirror/WifiWatcher.kt
+new file mode 100644
+index 0000000..9f8e713
+--- /dev/null
++++ b/android/app/src/main/java/com/quickmirror/WifiWatcher.kt
+@@ -0,0 +1,66 @@
++package com.quickmirror
++
++import android.Manifest
++import android.app.PendingIntent
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageManager
++import android.net.ConnectivityManager
++import android.net.NetworkCapabilities
++import android.net.NetworkRequest
++import android.provider.Settings
++
++/**
++ * Android switches Wireless debugging off when the Wi-Fi network changes.
++ * With WRITE_SECURE_SETTINGS (granted once by the PC app over USB) we switch it back on.
++ */
++object WifiWatcher {
++    fun canToggle(c: Context) =
++        c.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
++
++    /** Delivers Wi-Fi network events to WifiReceiver even when the app is not running. */
++    fun register(c: Context) {
++        val cm = c.getSystemService(ConnectivityManager::class.java)
++        val req = NetworkRequest.Builder()
++            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
++        val pi = PendingIntent.getBroadcast(
++            c, 1, Intent(c, WifiReceiver::class.java),
++            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
++        cm.registerNetworkCallback(req, pi)
++    }
++
++    fun onWifi(c: Context): Boolean {
++        val cm = c.getSystemService(ConnectivityManager::class.java)
++        val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
++        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
++    }
++
++    fun enableWirelessDebugging(c: Context) {
++        try { Settings.Global.putInt(c.contentResolver, "adb_wifi_enabled", 1) }
++        catch (_: SecurityException) { }
++    }
++}
++
++class WifiReceiver : BroadcastReceiver() {
++    override fun onReceive(c: Context, i: Intent) {
++        if (!WifiWatcher.canToggle(c)) return
++        val pending = goAsync()
++        Thread {
++            try {
++                // Android may turn it off just after the network settles, so set it a few times.
++                for (delay in longArrayOf(1500, 2500, 3500)) {
++                    Thread.sleep(delay)
++                    if (WifiWatcher.onWifi(c)) WifiWatcher.enableWirelessDebugging(c)
++                }
++            } finally { pending.finish() }
++        }.start()
++    }
++}
++
++class BootReceiver : BroadcastReceiver() {
++    override fun onReceive(c: Context, i: Intent) {
++        WifiWatcher.register(c)
++        if (WifiWatcher.canToggle(c) && WifiWatcher.onWifi(c)) WifiWatcher.enableWirelessDebugging(c)
++    }
++}
+diff --git a/windows/HotspotWindow.cs b/windows/HotspotWindow.cs
+new file mode 100644
+index 0000000..2a476be
+--- /dev/null
++++ b/windows/HotspotWindow.cs
+@@ -0,0 +1,148 @@
++using System.IO;
++using System.Windows;
++using System.Windows.Controls;
++using System.Windows.Media;
++using System.Windows.Media.Imaging;
++using QRCoder;
++using QuickMirror.Services;
++
++namespace QuickMirror;
++
++/// <summary>Share this PC's Wi-Fi so the phone can join it (no cable, no router needed).</summary>
++public class HotspotWindow : Window
++{
++    private readonly AdbService _adb;
++    private readonly HotspotService _hotspot;
++    private readonly CancellationToken _appToken;
++    private readonly Button _toggle;
++    private readonly TextBlock _status;
++    private readonly TextBlock _creds;
++    private readonly Border _qrBox;
++    private readonly Image _qr;
++    private CancellationTokenSource? _wait;
++    private bool _on;
++
++    public HotspotWindow(AdbService adb, HotspotService hotspot, Window owner, CancellationToken appToken)
++    {
++        _adb = adb; _hotspot = hotspot; _appToken = appToken;
++
++        Title = "PC hotspot";
++        Width = 400; SizeToContent = SizeToContent.Height;
++        ResizeMode = ResizeMode.NoResize;
++        Owner = owner; WindowStartupLocation = WindowStartupLocation.CenterOwner;
++        Background = (Brush)Application.Current.FindResource("Bg");
++        Foreground = (Brush)Application.Current.FindResource("Fg");
++
++        _toggle = new Button
++        {
++            Content = "Start PC hotspot",
++            Style = (Style)Application.Current.FindResource("AccentButton"),
++            Margin = new Thickness(0, 12, 0, 0)
++        };
++        _toggle.Click += Toggle_Click;
++
++        _qr = new Image { Width = 260, Height = 260 };
++        _qrBox = new Border
++        {
++            Background = Brushes.White, Padding = new Thickness(8), Margin = new Thickness(0, 12, 0, 0),
++            Visibility = Visibility.Collapsed, Child = _qr
++        };
++        _creds = new TextBlock { Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed };
++        _status = new TextBlock
++        {
++            Margin = new Thickness(0, 12, 0, 0), TextWrapping = TextWrapping.Wrap,
++            Foreground = (Brush)Application.Current.FindResource("Muted"),
++            Text = "First time with this phone? Close this window, click Pair by QR, then Trust phone."
++        };
++
++        Content = new StackPanel
++        {
++            Margin = new Thickness(16),
++            Children =
++            {
++                new TextBlock
++                {
++                    TextWrapping = TextWrapping.Wrap,
++                    Text = "Share this PC's Wi-Fi and join it with the phone. Wireless debugging then works " +
++                           "without a cable, and the phone app turns it back on each time it joins."
++                },
++                _toggle, _qrBox, _creds, _status
++            }
++        };
++
++        Closed += (_, _) => _wait?.Cancel();
++    }
++
++    private async void Toggle_Click(object sender, RoutedEventArgs e)
++    {
++        _toggle.IsEnabled = false;
++        try { if (_on) await StopAsync(); else await StartAsync(); }
++        finally { _toggle.IsEnabled = true; }
++    }
++
++    private async Task StartAsync()
++    {
++        _status.Text = "Starting hotspot...";
++        var (info, error) = await _hotspot.StartAsync(HotspotService.LoadSettings());
++        if (info == null) { _status.Text = error ?? "Could not start the hotspot."; return; }
++
++        _qr.Source = MakeQr(HotspotService.WifiQrPayload(info));
++        _qrBox.Visibility = Visibility.Visible;
++        _creds.Text = $"Network: {info.Ssid}\nPassword: {info.Password}";
++        _creds.Visibility = Visibility.Visible;
++        _toggle.Content = "Stop hotspot";
++        _on = true;
++        _status.Text = "Hotspot is on. On the phone, scan this QR with the camera (or Settings > Wi-Fi). Waiting for the phone...";
++
++        _wait?.Cancel();
++        _wait = CancellationTokenSource.CreateLinkedTokenSource(_appToken);
++        _ = WaitForPhoneAsync(_wait.Token);
++    }
++
++    private async Task StopAsync()
++    {
++        _wait?.Cancel();
++        var stopped = await _hotspot.StopAsync();
++        _qrBox.Visibility = Visibility.Collapsed;
++        _creds.Visibility = Visibility.Collapsed;
++        _toggle.Content = "Start PC hotspot";
++        _on = false;
++        _status.Text = stopped
++            ? "Hotspot stopped."
++            : "This hotspot was started in Windows, so it was left on. Turn it off in Windows settings.";
++    }
++
++    /// <summary>Keeps looking for the phone (Wireless debugging, found over mDNS) for up to 5 minutes.</summary>
++    private async Task WaitForPhoneAsync(CancellationToken ct)
++    {
++        for (int i = 0; i < 60 && !ct.IsCancellationRequested; i++)
++        {
++            try { await Task.Delay(5000, ct); } catch { return; }
++            try { await _adb.RestoreAsync(); } catch { }
++            List<Device> list;
++            try { list = await _adb.ListDevicesAsync(); } catch { continue; }
++            if (list.Any(d => d.IsReady && (d.Serial.Contains(':') || d.Serial.Contains("_adb-tls"))))
++            {
++                _status.Text = "Phone connected over the hotspot. Close this window, select it, and click Trust phone if you haven't yet.";
++                return;
++            }
++        }
++        if (!ct.IsCancellationRequested)
++            _status.Text = "No phone found yet. Make sure it joined the hotspot and Wireless debugging is on, then click Refresh in the main window.";
++    }
++
++    private static BitmapImage MakeQr(string payload)
++    {
++        using var gen = new QRCodeGenerator();
++        using var data = gen.CreateQrCode(payload, QRCodeGenerator.ECCLevel.Q);
++        var png = new PngByteQRCode(data).GetGraphic(10);
++        var bmp = new BitmapImage();
++        using var ms = new MemoryStream(png);
++        bmp.BeginInit();
++        bmp.CacheOption = BitmapCacheOption.OnLoad;
++        bmp.StreamSource = ms;
++        bmp.EndInit();
++        bmp.Freeze();
++        return bmp;
++    }
++}
+diff --git a/windows/MainWindow.xaml b/windows/MainWindow.xaml
+index 075cb8b..35a9ad2 100644
+--- a/windows/MainWindow.xaml
++++ b/windows/MainWindow.xaml
+@@ -25,6 +25,8 @@
+             <Button Content="Mirror" Style="{StaticResource AccentButton}" Margin="0,0,8,8" Click="Mirror_Click"/>
+             <Button Content="Files" Margin="0,0,8,8" Click="Files_Click"/>
+             <Button Content="Switch to Wi-Fi" Margin="0,0,8,8" Click="Wifi_Click"/>
++            <Button Content="Trust phone" Margin="0,0,8,8" Click="Trust_Click"/>
++            <Button Content="PC hotspot" Margin="0,0,8,8" Click="Hotspot_Click"/>
+             <Button Content="Pair by QR" Margin="0,0,8,8" Click="Qr_Click"/>
+         </WrapPanel>
+ 
+diff --git a/windows/MainWindow.xaml.cs b/windows/MainWindow.xaml.cs
+index e9a221c..ee9f3e5 100644
+--- a/windows/MainWindow.xaml.cs
++++ b/windows/MainWindow.xaml.cs
+@@ -1,5 +1,6 @@
+ using System.Collections.ObjectModel;
+ using System.IO;
++using System.Net.NetworkInformation;
+ using System.Security.Cryptography;
+ using System.Windows;
+ using System.Windows.Controls;
+@@ -17,6 +18,10 @@ public partial class MainWindow : Window
+     private readonly ObservableCollection<Device> _devices = new();
+     private readonly CancellationTokenSource _cts = new();
+     private string _lastSnapshot = "";
++    private readonly Dictionary<string, string> _ids = new();
++    private int _netGen;
++    private readonly HotspotService _hotspot = new();
++    private HotspotWindow? _hotspotWin;
+ 
+     public MainWindow()
+     {
+@@ -24,7 +29,13 @@ public partial class MainWindow : Window
+         _scrcpy = new ScrcpyService(_adb);
+         DeviceList.ItemsSource = _devices;
+         Loaded += async (_, _) => await StartupAsync();
+-        Closed += (_, _) => { _cts.Cancel(); _scrcpy.StopAll(); };
++        NetworkChange.NetworkAddressChanged += OnNetworkChanged;
++        Closed += (_, _) =>
++        {
++            NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
++            _cts.Cancel(); _scrcpy.StopAll();
++            try { Task.Run(() => _hotspot.StopAsync()).Wait(4000); } catch { }
++        };
+     }
+ 
+     private async Task StartupAsync()
+@@ -57,8 +68,8 @@ public partial class MainWindow : Window
+ 
+     private async Task UpdateListAsync(bool force)
+     {
+-        var list = await _adb.ListDevicesAsync();
+-        var snap = string.Join("|", list.Select(d => d.Serial + d.State));
++        var list = await WithTrustAsync(await _adb.ListDevicesAsync());
++        var snap = string.Join("|", list.Select(d => d.Serial + d.State + d.Trusted));
+         if (!force && snap == _lastSnapshot) return;
+         _lastSnapshot = snap;
+ 
+@@ -71,6 +82,39 @@ public partial class MainWindow : Window
+             Status("Look at your phone and tap Allow on the USB debugging prompt.");
+     }
+ 
++    /// <summary>Marks each ready phone as trusted only if its ID is in the trusted list.</summary>
++    private async Task<List<Device>> WithTrustAsync(List<Device> list)
++    {
++        foreach (var k in _ids.Keys.Where(k => !list.Any(d => d.Serial == k && d.IsReady)).ToList())
++            _ids.Remove(k); // serial gone: never reuse its ID for a different phone
++
++        var trusted = TrustedDevices.Load();
++        var result = new List<Device>();
++        foreach (var d in list)
++        {
++            string? id = null;
++            if (d.IsReady && !_ids.TryGetValue(d.Serial, out id))
++            {
++                id = await _adb.GetDeviceIdAsync(d.Serial);
++                if (id != null) _ids[d.Serial] = id;
++            }
++            result.Add(d with { DeviceId = id, Trusted = id != null && trusted.Contains(id) });
++        }
++        return result;
++    }
++
++    // PC network changed: the phone needs a few seconds to re-enable Wireless debugging, so retry.
++    private async void OnNetworkChanged(object? sender, EventArgs e)
++    {
++        var gen = Interlocked.Increment(ref _netGen);
++        for (int i = 0; i < 3; i++)
++        {
++            try { await Task.Delay(5000, _cts.Token); } catch { return; }
++            if (gen != _netGen) return;
++            try { await _adb.RestoreAsync(); } catch { }
++        }
++    }
++
+     private async void Refresh_Click(object sender, RoutedEventArgs e)
+     {
+         RefreshBtn.IsEnabled = false;
+@@ -87,6 +131,11 @@ public partial class MainWindow : Window
+     {
+         if (DeviceList.SelectedItem is not Device d) { Status("Select a phone first."); return null; }
+         if (needReady && !d.IsReady) { Status("Phone not ready: " + d.State); return null; }
++        if (needReady && !d.Trusted)
++        {
++            Status("This phone is not trusted. Click \"Trust phone\" and enter the PIN set in the phone app.");
++            return null;
++        }
+         return d;
+     }
+ 
+@@ -114,6 +163,62 @@ public partial class MainWindow : Window
+         Status("Sent to the phone's Download folder. " + r);
+     }
+ 
++    private async void Trust_Click(object sender, RoutedEventArgs e)
++    {
++        if (Selected() is not { } d) return;
++        if (!d.IsReady) { Status("Phone not ready: " + d.State); return; }
++        if (d.DeviceId == null) { Status("Could not read the phone's ID. Try again."); return; }
++
++        if (!d.Trusted)
++        {
++            if (AskPin() is not { } pin) return;
++            Status("Checking PIN...");
++            switch (await _adb.VerifyPinAsync(d.Serial, pin))
++            {
++                case PinResult.Ok: break;
++                case PinResult.Bad: Status("Wrong PIN."); return;
++                case PinResult.Locked: Status("Too many wrong tries. The phone locked PIN checks for 5 minutes."); return;
++                case PinResult.NotSet: Status("No PIN set yet. Open the QuickMirror phone app and tap Set / change PIN."); return;
++                default: Status("QuickMirror phone app not found. Install the APK and open it once."); return;
++            }
++            TrustedDevices.Add(d.DeviceId);
++        }
++
++        // Lets the phone app turn Wireless debugging back on after a Wi-Fi change.
++        var g = await _adb.GrantSecureSettingsAsync(d.Serial);
++        Status(g.Length == 0
++            ? "Trusted. The phone will now re-enable Wireless debugging by itself when Wi-Fi changes."
++            : g.Contains("SecurityException")
++                ? "Trusted, but the phone refused the permission. On Xiaomi: Developer options > turn on \"USB debugging (Security settings)\", then click Trust phone again."
++                : "Trusted, but the permission failed: " + g);
++        await UpdateListAsync(true);
++    }
++
++    private string? AskPin()
++    {
++        var box = new PasswordBox { MaxLength = 8, FontSize = 18, Margin = new Thickness(0, 10, 0, 12) };
++        var ok = new Button { Content = "OK", IsDefault = true, Style = (Style)FindResource("AccentButton") };
++        var win = new Window
++        {
++            Title = "Phone PIN", Width = 320, SizeToContent = SizeToContent.Height,
++            ResizeMode = ResizeMode.NoResize, Owner = this,
++            WindowStartupLocation = WindowStartupLocation.CenterOwner,
++            Background = (Brush)FindResource("Bg"), Foreground = (Brush)FindResource("Fg"),
++            Content = new StackPanel
++            {
++                Margin = new Thickness(16),
++                Children =
++                {
++                    new TextBlock { Text = "Enter the PIN set in the QuickMirror phone app:", TextWrapping = TextWrapping.Wrap },
++                    box, ok
++                }
++            }
++        };
++        ok.Click += (_, _) => win.DialogResult = true;
++        win.Loaded += (_, _) => box.Focus();
++        return win.ShowDialog() == true && box.Password.Length > 0 ? box.Password : null;
++    }
++
+     private async void Wifi_Click(object sender, RoutedEventArgs e)
+     {
+         if (Selected(true) is not { } d) return;
+@@ -125,6 +230,13 @@ public partial class MainWindow : Window
+             : $"Connected over Wi-Fi ({ep}). You can unplug the cable.");
+     }
+ 
++    private void Hotspot_Click(object sender, RoutedEventArgs e)
++    {
++        if (_hotspotWin is { IsLoaded: true }) { _hotspotWin.Activate(); return; }
++        _hotspotWin = new HotspotWindow(_adb, _hotspot, this, _cts.Token);
++        _hotspotWin.Show();
++    }
++
+     private async void Qr_Click(object sender, RoutedEventArgs e)
+     {
+         var name = "QM" + RandomNumberGenerator.GetInt32(1000, 9999);
+@@ -166,7 +278,7 @@ public partial class MainWindow : Window
+ 
+         var ep = await _adb.PairByQrAsync(name, password, cts.Token);
+         if (win.IsLoaded) win.Close();
+-        Status(ep == null ? "Pairing failed or timed out." : $"Paired and connected ({ep}). Next time just click Refresh.");
++        Status(ep == null ? "Pairing failed or timed out." : $"Paired and connected ({ep}). Now select it and click Trust phone.");
+     }
+ 
+     private void Status(string s) => StatusText.Text = s;
+diff --git a/windows/QuickMirror.csproj b/windows/QuickMirror.csproj
+index e7a447b..fe6a09c 100644
+--- a/windows/QuickMirror.csproj
++++ b/windows/QuickMirror.csproj
+@@ -1,7 +1,7 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+   <PropertyGroup>
+     <OutputType>WinExe</OutputType>
+-    <TargetFramework>net8.0-windows</TargetFramework>
++    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+     <UseWPF>true</UseWPF>
+     <Nullable>enable</Nullable>
+     <ImplicitUsings>enable</ImplicitUsings>
+diff --git a/windows/Services/AdbService.cs b/windows/Services/AdbService.cs
+index b2771c5..212224e 100644
+--- a/windows/Services/AdbService.cs
++++ b/windows/Services/AdbService.cs
+@@ -10,6 +10,8 @@ public record RemoteItem(string Name, bool IsDir)
+     public string Display => (IsDir ? "📁  " : "📄  ") + Name;
+ }
+ 
++public enum PinResult { Ok, Bad, Locked, NotSet, NoHelper }
++
+ public class AdbService
+ {
+     public static readonly string ToolsDir = Path.Combine(AppContext.BaseDirectory, "tools", "scrcpy");
+@@ -139,6 +141,33 @@ public class AdbService
+         return null;
+     }
+ 
++    // ---------- trust (PIN) and permissions ----------
++    /// <summary>Stable per-phone ID (stays the same on USB and Wi-Fi).</summary>
++    public async Task<string?> GetDeviceIdAsync(string serial)
++    {
++        var id = LastLine(await RunArgsAsync(
++            new[] { "-s", serial, "shell", "settings", "get", "secure", "android_id" }, 8000));
++        return id.Length >= 8 && !id.Contains(' ') ? id : null;
++    }
++
++    /// <summary>Asks the QuickMirror phone app to check the PIN (via its content provider).</summary>
++    public async Task<PinResult> VerifyPinAsync(string serial, string pin)
++    {
++        if (pin.Length == 0 || !pin.All(char.IsDigit)) return PinResult.Bad;
++        var o = await RunArgsAsync(new[] { "-s", serial, "shell", "content", "call",
++            "--uri", "content://com.quickmirror.pin", "--method", "verify", "--arg", pin }, 10000);
++        if (o.Contains("result=ok")) return PinResult.Ok;
++        if (o.Contains("result=locked")) return PinResult.Locked;
++        if (o.Contains("result=notset")) return PinResult.NotSet;
++        if (o.Contains("result=bad")) return PinResult.Bad;
++        return PinResult.NoHelper;
++    }
++
++    /// <summary>Lets the phone app turn Wireless debugging back on after a Wi-Fi change. Empty = success.</summary>
++    public async Task<string> GrantSecureSettingsAsync(string serial)
++        => (await RunArgsAsync(new[] { "-s", serial, "shell", "pm", "grant",
++            "com.quickmirror", "android.permission.WRITE_SECURE_SETTINGS" })).Trim();
++
+     // ---------- file transfer (same connection: USB or Wi-Fi) ----------
+     public async Task<List<RemoteItem>> ListDirAsync(string serial, string path)
+     {
+diff --git a/windows/Services/Device.cs b/windows/Services/Device.cs
+index 84b41f7..30e9eca 100644
+--- a/windows/Services/Device.cs
++++ b/windows/Services/Device.cs
+@@ -1,13 +1,13 @@
+ namespace QuickMirror.Services;
+ 
+-public record Device(string Serial, string State, string Model)
++public record Device(string Serial, string State, string Model, string? DeviceId = null, bool Trusted = false)
+ {
+     public bool IsWifi => Serial.Contains(':') || Serial.StartsWith("adb-");
+     public bool IsReady => State == "device";
+     public string Title =>
+         $"{(IsWifi ? "📶" : "🔌")} {Model} ({Serial}) - {State switch
+         {
+-            "device" => "ready",
++            "device" => Trusted ? "ready" : "NOT TRUSTED - click Trust phone",
+             "unauthorized" => "accept prompt on phone",
+             "offline" => "offline",
+             _ => State
+diff --git a/windows/Services/HotspotService.cs b/windows/Services/HotspotService.cs
+new file mode 100644
+index 0000000..8d94b39
+--- /dev/null
++++ b/windows/Services/HotspotService.cs
+@@ -0,0 +1,105 @@
++using System.IO;
++using System.Security.Cryptography;
++using System.Text.Json;
++using Windows.Networking.Connectivity;
++using Windows.Networking.NetworkOperators;
++
++namespace QuickMirror.Services;
++
++public record HotspotInfo(string Ssid, string Password);
++
++/// <summary>Starts/stops the Windows Mobile Hotspot so the phone can join this PC's Wi-Fi.</summary>
++public class HotspotService
++{
++    static readonly string FilePath = Path.Combine(
++        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "QuickMirror", "hotspot.json");
++
++    /// <summary>True only if QuickMirror turned the hotspot on (we never switch off a hotspot the user started).</summary>
++    public bool StartedByUs { get; private set; }
++
++    /// <summary>Name/password QuickMirror uses. Created once and kept in %AppData%\QuickMirror\hotspot.json.</summary>
++    public static HotspotInfo LoadSettings()
++    {
++        try
++        {
++            var s = JsonSerializer.Deserialize<HotspotInfo>(File.ReadAllText(FilePath));
++            if (s != null && s.Ssid.Length > 0 && s.Password.Length >= 8) return s;
++        }
++        catch { }
++        var created = new HotspotInfo(
++            "QuickMirror-" + RandomNumberGenerator.GetInt32(1000, 9999),
++            RandomNumberGenerator.GetString("abcdefghjkmnpqrstuvwxyz23456789", 10));
++        try
++        {
++            Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
++            File.WriteAllText(FilePath, JsonSerializer.Serialize(created));
++        }
++        catch { }
++        return created;
++    }
++
++    private static NetworkOperatorTetheringManager? Manager()
++    {
++        var profile = NetworkInformation.GetInternetConnectionProfile()
++                      ?? NetworkInformation.GetConnectionProfiles().FirstOrDefault();
++        return profile == null ? null : NetworkOperatorTetheringManager.CreateFromConnectionProfile(profile);
++    }
++
++    /// <summary>Starts the hotspot. If one is already on, returns its current name and password instead.</summary>
++    public async Task<(HotspotInfo? Info, string? Error)> StartAsync(HotspotInfo wanted)
++    {
++        try
++        {
++            var m = Manager();
++            if (m == null)
++                return (null, "No network connection found. Connect this PC to the internet first (Ethernet works best), then try again.");
++
++            if (m.TetheringOperationalState == TetheringOperationalState.On)
++            {
++                var cur = m.GetCurrentAccessPointConfiguration();
++                return (new HotspotInfo(cur.Ssid, cur.Passphrase), null);
++            }
++
++            var cfg = new NetworkOperatorTetheringAccessPointConfiguration
++            {
++                Ssid = wanted.Ssid,
++                Passphrase = wanted.Password
++            };
++            await m.ConfigureAccessPointAsync(cfg);
++            var r = await m.StartTetheringAsync();
++            if (r.Status != TetheringOperationStatus.Success)
++                return (null, $"Windows could not start the hotspot ({r.Status}). {r.AdditionalErrorMessage} " +
++                              "You can also turn on Mobile hotspot in Windows settings and click Start again.");
++            StartedByUs = true;
++            return (wanted, null);
++        }
++        catch (Exception ex)
++        {
++            return (null, "Could not start the hotspot: " + ex.Message);
++        }
++    }
++
++    /// <summary>Stops the hotspot if QuickMirror started it. Returns false if it was left on.</summary>
++    public async Task<bool> StopAsync()
++    {
++        if (!StartedByUs) return false;
++        try
++        {
++            var m = Manager();
++            if (m != null && m.TetheringOperationalState == TetheringOperationalState.On)
++                await m.StopTetheringAsync();
++        }
++        catch { }
++        StartedByUs = false;
++        return true;
++    }
++
++    /// <summary>Text for a "join this Wi-Fi" QR code (phone camera / Wi-Fi settings understand it).</summary>
++    public static string WifiQrPayload(HotspotInfo i)
++    {
++        static string Esc(string s) => s
++            .Replace("\\", "\\\\").Replace(";", "\\;").Replace(",", "\\,")
++            .Replace(":", "\\:").Replace("\"", "\\\"");
++        return $"WIFI:T:WPA;S:{Esc(i.Ssid)};P:{Esc(i.Password)};;";
++    }
++}
+diff --git a/windows/Services/ScrcpyService.cs b/windows/Services/ScrcpyService.cs
+index a2e22bd..75a5dd8 100644
+--- a/windows/Services/ScrcpyService.cs
++++ b/windows/Services/ScrcpyService.cs
+@@ -15,6 +15,7 @@ public class ScrcpyService
+ 
+     public void Start(Device d, MirrorOptions o)
+     {
++        if (!d.Trusted) return; // never mirror an unknown phone
+         if (IsRunning(d.Serial)) return;
+ 
+         var args = $"-s {d.Serial} --window-title \"{d.Model}\"";
+diff --git a/windows/Services/TrustedDevices.cs b/windows/Services/TrustedDevices.cs
+new file mode 100644
+index 0000000..a7737d5
+--- /dev/null
++++ b/windows/Services/TrustedDevices.cs
+@@ -0,0 +1,25 @@
++using System.IO;
++using System.Text.Json;
++
++namespace QuickMirror.Services;
++
++/// <summary>Phones that passed the PIN check, kept in %AppData%\QuickMirror\trusted.json.</summary>
++public static class TrustedDevices
++{
++    static readonly string FilePath = Path.Combine(
++        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "QuickMirror", "trusted.json");
++
++    public static HashSet<string> Load()
++    {
++        try { return JsonSerializer.Deserialize<HashSet<string>>(File.ReadAllText(FilePath)) ?? new(); }
++        catch { return new(); }
++    }
++
++    public static void Add(string deviceId)
++    {
++        var set = Load();
++        if (!set.Add(deviceId)) return;
++        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
++        File.WriteAllText(FilePath, JsonSerializer.Serialize(set));
++    }
++}
