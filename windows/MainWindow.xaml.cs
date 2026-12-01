@@ -34,7 +34,7 @@ public partial class MainWindow : Window
         {
             NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
             _cts.Cancel(); _scrcpy.StopAll();
-            try { Task.Run(() => _hotspot.StopAsync()).Wait(4000); } catch { }
+            try { Task.Run(() => _hotspot.StopAsync(onExit: true)).Wait(4000); } catch { }
         };
     }
 

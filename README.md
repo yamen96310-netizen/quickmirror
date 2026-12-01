@@ -18,6 +18,8 @@ Click **PC hotspot > Start PC hotspot**, then scan the QR with the phone camera 
 QuickMirror keeps looking for the phone and connects. After a Wi-Fi change the phone app turns
 Wireless debugging back on by itself (after the one-time **Trust phone** step below).
 Needs a Wi-Fi adapter that can host a hotspot, and this PC online (Ethernet is best).
+If Windows' own Mobile hotspot doesn't work on this PC, QuickMirror falls back to the older hosted-network
+hotspot plus Internet Connection Sharing (one admin approval; it stays on until you click Stop or restart).
 First time with a phone: **Pair by QR**, then **Trust phone**.
 
 ## Trusted phones (PIN)

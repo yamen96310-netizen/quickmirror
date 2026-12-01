@@ -83,7 +83,7 @@ public class HotspotWindow : Window
     private async Task StartAsync()
     {
         _status.Text = "Starting hotspot...";
-        var (info, error) = await _hotspot.StartAsync(HotspotService.LoadSettings());
+        var (info, error) = await _hotspot.StartAsync(HotspotService.LoadSettings(), msg => _status.Text = msg);
         if (info == null) { _status.Text = error ?? "Could not start the hotspot."; return; }
 
         _qr.Source = MakeQr(HotspotService.WifiQrPayload(info));
@@ -102,6 +102,7 @@ public class HotspotWindow : Window
     private async Task StopAsync()
     {
         _wait?.Cancel();
+        _status.Text = "Stopping hotspot...";
         var stopped = await _hotspot.StopAsync();
         _qrBox.Visibility = Visibility.Collapsed;
         _creds.Visibility = Visibility.Collapsed;
@@ -109,7 +110,7 @@ public class HotspotWindow : Window
         _on = false;
         _status.Text = stopped
             ? "Hotspot stopped."
-            : "This hotspot was started in Windows, so it was left on. Turn it off in Windows settings.";
+            : "The hotspot was left on (it was started outside QuickMirror, or stopping was not approved). Turn it off in Windows settings.";
     }
 
     /// <summary>Keeps looking for the phone (Wireless debugging, found over mDNS) for up to 5 minutes.</summary>
