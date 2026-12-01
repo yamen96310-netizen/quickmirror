@@ -15,6 +15,7 @@ public class ScrcpyService
 
     public void Start(Device d, MirrorOptions o)
     {
+        if (!d.Trusted) return; // never mirror an unknown phone
         if (IsRunning(d.Serial)) return;
 
         var args = $"-s {d.Serial} --window-title \"{d.Model}\"";

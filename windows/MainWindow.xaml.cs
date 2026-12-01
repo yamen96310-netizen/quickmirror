@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.IO;
+using System.Net.NetworkInformation;
 using System.Security.Cryptography;
 using System.Windows;
 using System.Windows.Controls;
@@ -17,6 +18,10 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<Device> _devices = new();
     private readonly CancellationTokenSource _cts = new();
     private string _lastSnapshot = "";
+    private readonly Dictionary<string, string> _ids = new();
+    private int _netGen;
+    private readonly HotspotService _hotspot = new();
+    private HotspotWindow? _hotspotWin;
 
     public MainWindow()
     {
@@ -24,7 +29,13 @@ public partial class MainWindow : Window
         _scrcpy = new ScrcpyService(_adb);
         DeviceList.ItemsSource = _devices;
         Loaded += async (_, _) => await StartupAsync();
-        Closed += (_, _) => { _cts.Cancel(); _scrcpy.StopAll(); };
+        NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+        Closed += (_, _) =>
+        {
+            NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+            _cts.Cancel(); _scrcpy.StopAll();
+            try { Task.Run(() => _hotspot.StopAsync()).Wait(4000); } catch { }
+        };
     }
 
     private async Task StartupAsync()
@@ -57,8 +68,8 @@ public partial class MainWindow : Window
 
     private async Task UpdateListAsync(bool force)
     {
-        var list = await _adb.ListDevicesAsync();
-        var snap = string.Join("|", list.Select(d => d.Serial + d.State));
+        var list = await WithTrustAsync(await _adb.ListDevicesAsync());
+        var snap = string.Join("|", list.Select(d => d.Serial + d.State + d.Trusted));
         if (!force && snap == _lastSnapshot) return;
         _lastSnapshot = snap;
 
@@ -69,6 +80,39 @@ public partial class MainWindow : Window
                                   ?? _devices.FirstOrDefault(d => d.IsReady);
         if (list.Any(d => d.State == "unauthorized"))
             Status("Look at your phone and tap Allow on the USB debugging prompt.");
+    }
+
+    /// <summary>Marks each ready phone as trusted only if its ID is in the trusted list.</summary>
+    private async Task<List<Device>> WithTrustAsync(List<Device> list)
+    {
+        foreach (var k in _ids.Keys.Where(k => !list.Any(d => d.Serial == k && d.IsReady)).ToList())
+            _ids.Remove(k); // serial gone: never reuse its ID for a different phone
+
+        var trusted = TrustedDevices.Load();
+        var result = new List<Device>();
+        foreach (var d in list)
+        {
+            string? id = null;
+            if (d.IsReady && !_ids.TryGetValue(d.Serial, out id))
+            {
+                id = await _adb.GetDeviceIdAsync(d.Serial);
+                if (id != null) _ids[d.Serial] = id;
+            }
+            result.Add(d with { DeviceId = id, Trusted = id != null && trusted.Contains(id) });
+        }
+        return result;
+    }
+
+    // PC network changed: the phone needs a few seconds to re-enable Wireless debugging, so retry.
+    private async void OnNetworkChanged(object? sender, EventArgs e)
+    {
+        var gen = Interlocked.Increment(ref _netGen);
+        for (int i = 0; i < 3; i++)
+        {
+            try { await Task.Delay(5000, _cts.Token); } catch { return; }
+            if (gen != _netGen) return;
+            try { await _adb.RestoreAsync(); } catch { }
+        }
     }
 
     private async void Refresh_Click(object sender, RoutedEventArgs e)
@@ -87,6 +131,11 @@ public partial class MainWindow : Window
     {
         if (DeviceList.SelectedItem is not Device d) { Status("Select a phone first."); return null; }
         if (needReady && !d.IsReady) { Status("Phone not ready: " + d.State); return null; }
+        if (needReady && !d.Trusted)
+        {
+            Status("This phone is not trusted. Click \"Trust phone\" and enter the PIN set in the phone app.");
+            return null;
+        }
         return d;
     }
 
@@ -114,6 +163,62 @@ public partial class MainWindow : Window
         Status("Sent to the phone's Download folder. " + r);
     }
 
+    private async void Trust_Click(object sender, RoutedEventArgs e)
+    {
+        if (Selected() is not { } d) return;
+        if (!d.IsReady) { Status("Phone not ready: " + d.State); return; }
+        if (d.DeviceId == null) { Status("Could not read the phone's ID. Try again."); return; }
+
+        if (!d.Trusted)
+        {
+            if (AskPin() is not { } pin) return;
+            Status("Checking PIN...");
+            switch (await _adb.VerifyPinAsync(d.Serial, pin))
+            {
+                case PinResult.Ok: break;
+                case PinResult.Bad: Status("Wrong PIN."); return;
+                case PinResult.Locked: Status("Too many wrong tries. The phone locked PIN checks for 5 minutes."); return;
+                case PinResult.NotSet: Status("No PIN set yet. Open the QuickMirror phone app and tap Set / change PIN."); return;
+                default: Status("QuickMirror phone app not found. Install the APK and open it once."); return;
+            }
+            TrustedDevices.Add(d.DeviceId);
+        }
+
+        // Lets the phone app turn Wireless debugging back on after a Wi-Fi change.
+        var g = await _adb.GrantSecureSettingsAsync(d.Serial);
+        Status(g.Length == 0
+            ? "Trusted. The phone will now re-enable Wireless debugging by itself when Wi-Fi changes."
+            : g.Contains("SecurityException")
+                ? "Trusted, but the phone refused the permission. On Xiaomi: Developer options > turn on \"USB debugging (Security settings)\", then click Trust phone again."
+                : "Trusted, but the permission failed: " + g);
+        await UpdateListAsync(true);
+    }
+
+    private string? AskPin()
+    {
+        var box = new PasswordBox { MaxLength = 8, FontSize = 18, Margin = new Thickness(0, 10, 0, 12) };
+        var ok = new Button { Content = "OK", IsDefault = true, Style = (Style)FindResource("AccentButton") };
+        var win = new Window
+        {
+            Title = "Phone PIN", Width = 320, SizeToContent = SizeToContent.Height,
+            ResizeMode = ResizeMode.NoResize, Owner = this,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = (Brush)FindResource("Bg"), Foreground = (Brush)FindResource("Fg"),
+            Content = new StackPanel
+            {
+                Margin = new Thickness(16),
+                Children =
+                {
+                    new TextBlock { Text = "Enter the PIN set in the QuickMirror phone app:", TextWrapping = TextWrapping.Wrap },
+                    box, ok
+                }
+            }
+        };
+        ok.Click += (_, _) => win.DialogResult = true;
+        win.Loaded += (_, _) => box.Focus();
+        return win.ShowDialog() == true && box.Password.Length > 0 ? box.Password : null;
+    }
+
     private async void Wifi_Click(object sender, RoutedEventArgs e)
     {
         if (Selected(true) is not { } d) return;
@@ -123,6 +228,13 @@ public partial class MainWindow : Window
         Status(ep == null
             ? "Could not switch. Is the phone on the same Wi-Fi as this PC?"
             : $"Connected over Wi-Fi ({ep}). You can unplug the cable.");
+    }
+
+    private void Hotspot_Click(object sender, RoutedEventArgs e)
+    {
+        if (_hotspotWin is { IsLoaded: true }) { _hotspotWin.Activate(); return; }
+        _hotspotWin = new HotspotWindow(_adb, _hotspot, this, _cts.Token);
+        _hotspotWin.Show();
     }
 
     private async void Qr_Click(object sender, RoutedEventArgs e)
@@ -166,7 +278,7 @@ public partial class MainWindow : Window
 
         var ep = await _adb.PairByQrAsync(name, password, cts.Token);
         if (win.IsLoaded) win.Close();
-        Status(ep == null ? "Pairing failed or timed out." : $"Paired and connected ({ep}). Next time just click Refresh.");
+        Status(ep == null ? "Pairing failed or timed out." : $"Paired and connected ({ep}). Now select it and click Trust phone.");
     }
 
     private void Status(string s) => StatusText.Text = s;

@@ -13,6 +13,21 @@ Windows app (WPF, .NET 8) + tiny Android helper app. Uses adb and scrcpy (Apache
 
 Saved Wi-Fi devices reconnect automatically at startup.
 
+## Connect through this PC's hotspot (no cable, no router)
+Click **PC hotspot > Start PC hotspot**, then scan the QR with the phone camera to join it.
+QuickMirror keeps looking for the phone and connects. After a Wi-Fi change the phone app turns
+Wireless debugging back on by itself (after the one-time **Trust phone** step below).
+Needs a Wi-Fi adapter that can host a hotspot, and this PC online (Ethernet is best).
+First time with a phone: **Pair by QR**, then **Trust phone**.
+
+## Trusted phones (PIN)
+1. In the phone app tap **Set / change PIN**.
+2. In the PC app select the phone and click **Trust phone**, enter the PIN.
+Only trusted phones can be mirrored, get files, or switch to Wi-Fi. Unknown phones show "NOT TRUSTED".
+Trusting also grants the phone app permission to turn Wireless debugging back on after a Wi-Fi change.
+Xiaomi/HyperOS: turn on Developer options > **USB debugging (Security settings)** first, and allow
+QuickMirror to autostart and run without battery restrictions.
+
 ## Build locally
 Windows (Visual Studio 2022 or `dotnet` SDK 8 on Win11):
 ```

@@ -1,14 +1,18 @@
 package com.quickmirror
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputFilter
+import android.text.InputType
 import android.view.Gravity
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -44,6 +48,7 @@ class MainActivity : Activity() {
                 toast("Copied $ip")
             }
         })
+        root.addView(button("Set / change PIN") { pinDialog() })
         root.addView(button("Refresh") { refresh() })
 
         root.addView(TextView(this).apply {
@@ -53,10 +58,12 @@ class MainActivity : Activity() {
                 "1. Turn on USB debugging (Developer options).\n" +
                 "2. USB: plug into the PC and tap Allow.\n" +
                 "3. Wi-Fi: turn on Wireless debugging, then in the PC app click " +
-                "\"Pair by QR\" and scan it from Wireless debugging > Pair device with QR code."
+                "\"Pair by QR\" and scan it from Wireless debugging > Pair device with QR code.\n" +
+                "4. Set a PIN here, then click \"Trust phone\" in the PC app and enter it."
             gravity = Gravity.START
         })
         setContentView(root)
+        WifiWatcher.register(this)
     }
 
     override fun onResume() {
@@ -70,7 +77,36 @@ class MainActivity : Activity() {
         val usb = Settings.Global.getInt(contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
         val wifi = Settings.Global.getInt(contentResolver, "adb_wifi_enabled", 0) == 1
         status.text = "USB debugging: ${if (usb) "ON" else "off"}\n" +
-            "Wireless debugging: ${if (wifi) "ON" else "off"}"
+            "Wireless debugging: ${if (wifi) "ON" else "off"}\n" +
+            "PIN: ${if (Pin.isSet(this)) "set" else "NOT SET"}\n" +
+            "Auto re-enable on Wi-Fi change: ${if (WifiWatcher.canToggle(this)) "ON" else "off (click Trust phone on the PC)"}"
+    }
+
+    private fun pinDialog() {
+        fun field(h: String) = EditText(this).apply {
+            hint = h
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            filters = arrayOf(InputFilter.LengthFilter(8))
+        }
+        val hadPin = Pin.isSet(this)
+        val oldPin = field("Current PIN")
+        val newPin = field("New PIN (4-8 digits)")
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+            if (hadPin) addView(oldPin)
+            addView(newPin)
+        }
+        AlertDialog.Builder(this).setTitle("PIN").setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val n = newPin.text.toString()
+                when {
+                    n.length !in 4..8 -> toast("PIN must be 4-8 digits")
+                    hadPin && Pin.verify(this, oldPin.text.toString()) != "ok" -> toast("Wrong current PIN")
+                    else -> { Pin.set(this, n); toast("PIN saved"); refresh() }
+                }
+            }
+            .setNegativeButton("Cancel", null).show()
     }
 
     private fun wifiIp(): String? {

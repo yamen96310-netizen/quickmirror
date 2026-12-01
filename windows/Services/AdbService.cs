@@ -10,6 +10,8 @@ public record RemoteItem(string Name, bool IsDir)
     public string Display => (IsDir ? "📁  " : "📄  ") + Name;
 }
 
+public enum PinResult { Ok, Bad, Locked, NotSet, NoHelper }
+
 public class AdbService
 {
     public static readonly string ToolsDir = Path.Combine(AppContext.BaseDirectory, "tools", "scrcpy");
@@ -138,6 +140,33 @@ public class AdbService
         }
         return null;
     }
+
+    // ---------- trust (PIN) and permissions ----------
+    /// <summary>Stable per-phone ID (stays the same on USB and Wi-Fi).</summary>
+    public async Task<string?> GetDeviceIdAsync(string serial)
+    {
+        var id = LastLine(await RunArgsAsync(
+            new[] { "-s", serial, "shell", "settings", "get", "secure", "android_id" }, 8000));
+        return id.Length >= 8 && !id.Contains(' ') ? id : null;
+    }
+
+    /// <summary>Asks the QuickMirror phone app to check the PIN (via its content provider).</summary>
+    public async Task<PinResult> VerifyPinAsync(string serial, string pin)
+    {
+        if (pin.Length == 0 || !pin.All(char.IsDigit)) return PinResult.Bad;
+        var o = await RunArgsAsync(new[] { "-s", serial, "shell", "content", "call",
+            "--uri", "content://com.quickmirror.pin", "--method", "verify", "--arg", pin }, 10000);
+        if (o.Contains("result=ok")) return PinResult.Ok;
+        if (o.Contains("result=locked")) return PinResult.Locked;
+        if (o.Contains("result=notset")) return PinResult.NotSet;
+        if (o.Contains("result=bad")) return PinResult.Bad;
+        return PinResult.NoHelper;
+    }
+
+    /// <summary>Lets the phone app turn Wireless debugging back on after a Wi-Fi change. Empty = success.</summary>
+    public async Task<string> GrantSecureSettingsAsync(string serial)
+        => (await RunArgsAsync(new[] { "-s", serial, "shell", "pm", "grant",
+            "com.quickmirror", "android.permission.WRITE_SECURE_SETTINGS" })).Trim();
 
     // ---------- file transfer (same connection: USB or Wi-Fi) ----------
     public async Task<List<RemoteItem>> ListDirAsync(string serial, string path)
