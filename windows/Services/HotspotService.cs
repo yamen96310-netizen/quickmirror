@@ -169,7 +169,10 @@ try {
   if ($LASTEXITCODE -ne 0) { exit 11 }
   Start-Service SharedAccess -ErrorAction SilentlyContinue
   $s = New-Object -ComObject HNetCfg.HNetShare
-  $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1
+  # Share a real adapter, never a VPN adapter (a VPN becomes the default route when it connects).
+  $routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric
+  $route = $routes | Where-Object { Get-NetAdapter -InterfaceIndex $_.ifIndex -Physical -ErrorAction SilentlyContinue } | Select-Object -First 1
+  if (-not $route) { $route = $routes | Select-Object -First 1 }
   if (-not $route) { exit 10 }
   $pubName = (Get-NetAdapter -InterfaceIndex $route.ifIndex).Name
   $hosted = $null; $public = $null

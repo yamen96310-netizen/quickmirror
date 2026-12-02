@@ -112,6 +112,12 @@ public partial class MainWindow : Window
             try { await Task.Delay(5000, _cts.Token); } catch { return; }
             if (gen != _netGen) return;
             try { await _adb.RestoreAsync(); } catch { }
+            try
+            {
+                if (!(await _adb.ListDevicesAsync()).Any(d => d.IsReady))
+                    await _adb.FindPhoneAsync(_cts.Token);
+            }
+            catch { }
         }
     }
 

@@ -21,6 +21,9 @@ public class HotspotWindow : Window
     private readonly Image _qr;
     private CancellationTokenSource? _wait;
     private bool _on;
+    private System.Windows.Threading.DispatcherTimer? _watch;
+    private bool _seen;
+    private int _ticks;
 
     public HotspotWindow(AdbService adb, HotspotService hotspot, Window owner, CancellationToken appToken)
     {
@@ -70,7 +73,7 @@ public class HotspotWindow : Window
             }
         };
 
-        Closed += (_, _) => _wait?.Cancel();
+        Closed += (_, _) => { _wait?.Cancel(); _watch?.Stop(); };
     }
 
     private async void Toggle_Click(object sender, RoutedEventArgs e)
@@ -92,6 +95,7 @@ public class HotspotWindow : Window
         _creds.Visibility = Visibility.Visible;
         _toggle.Content = "Stop hotspot";
         _on = true;
+        StartWatch();
         _status.Text = "Hotspot is on. On the phone, scan this QR with the camera (or Settings > Wi-Fi). Waiting for the phone...";
 
         _wait?.Cancel();
@@ -102,6 +106,7 @@ public class HotspotWindow : Window
     private async Task StopAsync()
     {
         _wait?.Cancel();
+        _watch?.Stop();
         _status.Text = "Stopping hotspot...";
         var stopped = await _hotspot.StopAsync();
         _qrBox.Visibility = Visibility.Collapsed;
@@ -111,6 +116,33 @@ public class HotspotWindow : Window
         _status.Text = stopped
             ? "Hotspot stopped."
             : "The hotspot was left on (it was started outside QuickMirror, or stopping was not approved). Turn it off in Windows settings.";
+    }
+
+    /// <summary>Notices when the hotspot goes away (for example when a VPN is turned on) instead of waiting forever.</summary>
+    private void StartWatch()
+    {
+        _seen = false; _ticks = 0;
+        _watch ??= new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        _watch.Tick -= Watch_Tick;
+        _watch.Tick += Watch_Tick;
+        _watch.Start();
+    }
+
+    private void Watch_Tick(object? sender, EventArgs e)
+    {
+        _ticks++;
+        if (AdbService.HotspotActive()) { _seen = true; return; }
+        if (!_seen && _ticks < 12) return; // sharing can take up to a minute to come up
+
+        _watch?.Stop();
+        _wait?.Cancel();
+        _on = false;
+        _qrBox.Visibility = Visibility.Collapsed;
+        _creds.Visibility = Visibility.Collapsed;
+        _toggle.Content = "Start PC hotspot";
+        _status.Text = _seen
+            ? "The hotspot dropped. A VPN or another network change on this PC can do that. Click Start PC hotspot to bring it back; the phone rejoins by itself."
+            : "The hotspot started but never got its address (sharing failed). Click Start PC hotspot to try again.";
     }
 
     /// <summary>Keeps looking for the phone (mDNS first, then a port scan) for up to 5 minutes.</summary>

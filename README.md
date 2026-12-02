@@ -17,6 +17,7 @@ Saved Wi-Fi devices reconnect automatically at startup.
 Click **PC hotspot > Start PC hotspot**, then scan the QR with the phone camera to join it.
 QuickMirror keeps looking for the phone and connects. After a Wi-Fi change the phone app turns
 Wireless debugging back on by itself (after the one-time **Trust phone** step below).
+Turning a VPN on or off on the PC can drop the hotspot; QuickMirror then says so, and **Start PC hotspot** brings it back.
 Needs a Wi-Fi adapter that can host a hotspot, and this PC online (Ethernet is best).
 If Windows' own Mobile hotspot doesn't work on this PC, QuickMirror falls back to the older hosted-network
 hotspot plus Internet Connection Sharing (one admin approval; it stays on until you click Stop or restart).
