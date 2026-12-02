@@ -1,6 +1,9 @@
 package com.quickmirror
 
 import android.app.Activity
+import android.os.Build
+import android.content.pm.PackageManager
+import android.Manifest
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -49,6 +52,9 @@ class MainActivity : Activity() {
             }
         })
         root.addView(button("Set / change PIN") { pinDialog() })
+        root.addView(button("Keep Wireless debugging on: on / off") {
+            WifiGuard.set(this, !WifiGuard.enabled(this)); refresh()
+        })
         root.addView(button("Refresh") { refresh() })
 
         root.addView(TextView(this).apply {
@@ -64,6 +70,10 @@ class MainActivity : Activity() {
         })
         setContentView(root)
         WifiWatcher.register(this)
+        WifiGuard.apply(this)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
     }
 
     override fun onResume() {
@@ -79,6 +89,7 @@ class MainActivity : Activity() {
         status.text = "USB debugging: ${if (usb) "ON" else "off"}\n" +
             "Wireless debugging: ${if (wifi) "ON" else "off"}\n" +
             "PIN: ${if (Pin.isSet(this)) "set" else "NOT SET"}\n" +
+            "Keep Wireless debugging on: ${if (WifiGuard.enabled(this)) "ON" else "off"}\n" +
             "Auto re-enable on Wi-Fi change: ${if (WifiWatcher.canToggle(this)) "ON" else "off (click Trust phone on the PC)"}"
     }
 

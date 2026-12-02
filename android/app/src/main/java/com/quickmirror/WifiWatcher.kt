@@ -28,12 +28,23 @@ object WifiWatcher {
             c, 1, Intent(c, WifiReceiver::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
         cm.registerNetworkCallback(req, pi)
+        // VPN turning on/off also makes Android switch Wireless debugging off.
+        val vpnReq = NetworkRequest.Builder()
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN).build()
+        val vpnPi = PendingIntent.getBroadcast(
+            c, 2, Intent(c, WifiReceiver::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+        cm.registerNetworkCallback(vpnReq, vpnPi)
     }
 
+    /** True if a Wi-Fi network is connected, even when a VPN is the active network. */
+    @Suppress("DEPRECATION")
     fun onWifi(c: Context): Boolean {
         val cm = c.getSystemService(ConnectivityManager::class.java)
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        return cm.allNetworks.any { n ->
+            cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }
     }
 
     fun enableWirelessDebugging(c: Context) {
@@ -61,6 +72,7 @@ class WifiReceiver : BroadcastReceiver() {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
         WifiWatcher.register(c)
+        WifiGuard.apply(c)
         if (WifiWatcher.canToggle(c) && WifiWatcher.onWifi(c)) WifiWatcher.enableWirelessDebugging(c)
     }
 }

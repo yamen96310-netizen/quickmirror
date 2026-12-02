@@ -98,7 +98,12 @@ public partial class MainWindow : Window
                 id = await _adb.GetDeviceIdAsync(d.Serial);
                 if (id != null) _ids[d.Serial] = id;
             }
-            result.Add(d with { DeviceId = id, Trusted = id != null && trusted.Contains(id) });
+            var trustedNow = id != null && trusted.Contains(id);
+            result.Add(d with { DeviceId = id, Trusted = trustedNow });
+            // Remember a trusted phone's Wi-Fi address, so it can be found again by a port scan when mDNS fails (e.g. PC VPN).
+            if (trustedNow && System.Text.RegularExpressions.Regex.IsMatch(d.Serial, @"^\d+\.\d+\.\d+\.\d+:\d+$")
+                && !SavedDevices.Load().Contains(d.Serial))
+                SavedDevices.Replace(d.Serial);
         }
         return result;
     }
@@ -127,10 +132,10 @@ public partial class MainWindow : Window
         Status("Restoring devices...");
         await _adb.RestoreAsync();
         await UpdateListAsync(true);
-        if (_devices.Count == 0 && AdbService.HotspotActive())
+        if (_devices.Count == 0)
         {
-            Status("Searching for the phone on the hotspot...");
-            try { await _adb.FindPhoneOnHotspotAsync(_cts.Token); } catch { }
+            Status("Searching for the phone on the network...");
+            try { await _adb.FindPhoneAsync(_cts.Token); } catch { }
             await UpdateListAsync(true);
         }
         Status(_devices.Count == 0

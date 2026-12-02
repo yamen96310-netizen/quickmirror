@@ -3,6 +3,9 @@
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Granted once by the PC app over USB: pm grant com.quickmirror android.permission.WRITE_SECURE_SETTINGS -->
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
         tools:ignore="ProtectedPermissions" />
@@ -21,6 +24,16 @@
             android:name=".PinProvider"
             android:authorities="com.quickmirror.pin"
             android:exported="true" />
+
+        <!-- exported so the PC app can start it over adb right after granting the permission -->
+        <service
+            android:name=".WifiGuardService"
+            android:exported="true"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps ADB wireless debugging switched on for the QuickMirror PC app" />
+        </service>
 
         <receiver android:name=".WifiReceiver" android:exported="false" />
         <receiver android:name=".BootReceiver" android:exported="false">

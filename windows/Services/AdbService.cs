@@ -153,21 +153,46 @@ public class AdbService
             n.GetIPProperties().UnicastAddresses.Any(a => a.Address.ToString() == HotspotGateway));
 
     /// <summary>
-    /// Finds phones on the hotspot, looks for their Wireless-debugging port (random, so scanned) and
-    /// runs "adb connect". Returns the endpoint, or null if nothing was found.
+    /// Finds the phone without mDNS: looks at devices on this PC's hotspot and at phones connected before,
+    /// scans them for the Wireless-debugging port (random, so scanned) and runs "adb connect".
+    /// Returns the endpoint, or null if nothing was found.
     /// </summary>
-    public async Task<string?> FindPhoneOnHotspotAsync(CancellationToken ct)
+    public async Task<string?> FindPhoneAsync(CancellationToken ct)
     {
-        if (!HotspotActive()) return null;
-        foreach (var ip in await HotspotClientsAsync(ct))
+        var ips = new List<string>();
+        if (HotspotActive()) ips.AddRange(await HotspotClientsAsync(ct));
+        foreach (var saved in SavedDevices.Load())
         {
-            foreach (var port in await OpenPortsAsync(ip, 32768, 61000, ct))
+            var ip = saved.Split(':')[0];
+            if (!ips.Contains(ip) && await ReachableAsync(ip, ct)) ips.Add(ip);
+        }
+
+        foreach (var ip in ips)
+        {
+            var ports = await OpenPortsAsync(ip, 5555, 5555, ct);
+            ports.AddRange(await OpenPortsAsync(ip, 32768, 61000, ct));
+            foreach (var port in ports)
             {
                 var endpoint = $"{ip}:{port}";
-                if (await ConnectAsync(endpoint)) return endpoint;
+                if (await ConnectAsync(endpoint)) { SavedDevices.Replace(endpoint); return endpoint; }
             }
         }
         return null;
+    }
+
+    private static async Task<bool> ReachableAsync(string ip, CancellationToken ct)
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var ping = new Ping();
+                if ((await ping.SendPingAsync(ip, 600)).Status == IPStatus.Success) return true;
+            }
+            catch { }
+        }
+        return false;
     }
 
     private static async Task<List<string>> HotspotClientsAsync(CancellationToken ct)
@@ -237,8 +262,15 @@ public class AdbService
 
     /// <summary>Lets the phone app turn Wireless debugging back on after a Wi-Fi change. Empty = success.</summary>
     public async Task<string> GrantSecureSettingsAsync(string serial)
-        => (await RunArgsAsync(new[] { "-s", serial, "shell", "pm", "grant",
+    {
+        var result = (await RunArgsAsync(new[] { "-s", serial, "shell", "pm", "grant",
             "com.quickmirror", "android.permission.WRITE_SECURE_SETTINGS" })).Trim();
+        if (result.Length == 0)
+            // start the phone-side guard that keeps Wireless debugging on
+            await RunArgsAsync(new[] { "-s", serial, "shell", "am", "start-foreground-service",
+                "-n", "com.quickmirror/.WifiGuardService" });
+        return result;
+    }
 
     // ---------- file transfer (same connection: USB or Wi-Fi) ----------
     public async Task<List<RemoteItem>> ListDirAsync(string serial, string path)
@@ -283,6 +315,16 @@ public static class SavedDevices
     {
         try { return JsonSerializer.Deserialize<List<string>>(File.ReadAllText(FilePath)) ?? new(); }
         catch { return new(); }
+    }
+
+    /// <summary>Adds the endpoint and drops older entries for the same IP (the port changes every time).</summary>
+    public static void Replace(string endpoint)
+    {
+        var host = endpoint.Split(':')[0];
+        var list = Load().Where(e => e.Split(':')[0] != host).ToList();
+        list.Add(endpoint);
+        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+        File.WriteAllText(FilePath, JsonSerializer.Serialize(list));
     }
 
     public static void Add(string endpoint)

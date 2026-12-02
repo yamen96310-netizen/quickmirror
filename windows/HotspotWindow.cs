@@ -157,7 +157,7 @@ public class HotspotWindow : Window
                 await _adb.RestoreAsync();
                 if (await PhoneConnectedAsync()) { Done(); return; }
                 _status.Text = "Searching for the phone on the hotspot...";
-                await _adb.FindPhoneOnHotspotAsync(ct);
+                await _adb.FindPhoneAsync(ct);
                 if (await PhoneConnectedAsync()) { Done(); return; }
             }
             catch (OperationCanceledException) { return; }

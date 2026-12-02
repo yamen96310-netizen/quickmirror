@@ -28,6 +28,8 @@ First time with a phone: **Pair by QR**, then **Trust phone**.
 2. In the PC app select the phone and click **Trust phone**, enter the PIN.
 Only trusted phones can be mirrored, get files, or switch to Wi-Fi. Unknown phones show "NOT TRUSTED".
 Trusting also grants the phone app permission to turn Wireless debugging back on after a Wi-Fi change.
+A small background service (a notification shows while it runs) keeps it on, also after a VPN is turned on/off.
+Use **Keep Wireless debugging on** in the phone app to switch this off.
 Xiaomi/HyperOS: turn on Developer options > **USB debugging (Security settings)** first, and allow
 QuickMirror to autostart and run without battery restrictions.
 
