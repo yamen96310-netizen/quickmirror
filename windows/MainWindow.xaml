@@ -27,6 +27,7 @@
             <Button Content="Switch to Wi-Fi" Margin="0,0,8,8" Click="Wifi_Click"/>
             <Button Content="Trust phone" Margin="0,0,8,8" Click="Trust_Click"/>
             <Button Content="PC hotspot" Margin="0,0,8,8" Click="Hotspot_Click"/>
+            <Button Content="Connect by IP" Margin="0,0,8,8" Click="ConnectIp_Click"/>
             <Button Content="Pair by QR" Margin="0,0,8,8" Click="Qr_Click"/>
         </WrapPanel>
 

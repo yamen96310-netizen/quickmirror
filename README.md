@@ -23,6 +23,11 @@ If Windows' own Mobile hotspot doesn't work on this PC, QuickMirror falls back t
 hotspot plus Internet Connection Sharing (one admin approval; it stays on until you click Stop or restart).
 First time with a phone: **Pair by QR**, then **Trust phone**.
 
+## Phone not found?
+**Refresh** looks for the phone with mDNS, then scans the PC's networks for it. If that fails, click **Connect by IP**
+and type the IP shown in the phone app (the Wireless debugging port is found automatically). The phone must have
+Wireless debugging ON and have been paired with this PC once (**Pair by QR**).
+
 ## Trusted phones (PIN)
 1. In the phone app tap **Set / change PIN**.
 2. In the PC app select the phone and click **Trust phone**, enter the PIN.

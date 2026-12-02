@@ -152,68 +152,123 @@ public class AdbService
             n.OperationalStatus == OperationalStatus.Up &&
             n.GetIPProperties().UnicastAddresses.Any(a => a.Address.ToString() == HotspotGateway));
 
+    /// <summary>What the last search looked at (shown to the user when nothing was found).</summary>
+    public string LastScanReport { get; private set; } = "";
+
+    // A computer, router or printer usually has one of these open; a phone almost never does.
+    private static readonly int[] BusyPorts = { 22, 53, 80, 135, 139, 443, 445, 554, 3389, 8080, 9100 };
+
     /// <summary>
-    /// Finds the phone without mDNS: looks at devices on this PC's hotspot and at phones connected before,
-    /// scans them for the Wireless-debugging port (random, so scanned) and runs "adb connect".
-    /// Returns the endpoint, or null if nothing was found.
+    /// Finds the phone without mDNS: looks at phones connected before and at the other devices on this PC's
+    /// networks (Wi-Fi, Ethernet, hotspot), scans them for the Wireless-debugging port (random, so scanned)
+    /// and runs "adb connect". Returns the endpoint, or null if nothing was found.
     /// </summary>
     public async Task<string?> FindPhoneAsync(CancellationToken ct)
     {
-        var ips = new List<string>();
-        if (HotspotActive()) ips.AddRange(await HotspotClientsAsync(ct));
-        foreach (var saved in SavedDevices.Load())
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(TimeSpan.FromSeconds(75));
+        var token = budget.Token;
+        var report = new List<string>();
+        try
         {
-            var ip = saved.Split(':')[0];
-            if (!ips.Contains(ip) && await ReachableAsync(ip, ct)) ips.Add(ip);
-        }
-
-        foreach (var ip in ips)
-        {
-            var ports = await OpenPortsAsync(ip, 5555, 5555, ct);
-            ports.AddRange(await OpenPortsAsync(ip, 32768, 61000, ct));
-            foreach (var port in ports)
+            var ips = new List<string>();
+            foreach (var saved in SavedDevices.Load().TakeLast(4))
             {
-                var endpoint = $"{ip}:{port}";
-                if (await ConnectAsync(endpoint)) { SavedDevices.Replace(endpoint); return endpoint; }
+                var ip = saved.Split(':')[0];
+                if (!ips.Contains(ip)) ips.Add(ip);
             }
+            foreach (var ip in await NeighborsAsync(token))
+            {
+                if (ips.Contains(ip) || await LooksLikeComputerAsync(ip, token)) continue;
+                ips.Add(ip);
+            }
+            foreach (var ip in ips)
+            {
+                var endpoint = await FindPhoneAtAsync(ip, token, report);
+                if (endpoint != null) { LastScanReport = ""; return endpoint; }
+            }
+            LastScanReport = ips.Count == 0
+                ? "No other devices were seen on this PC's networks."
+                : $"Looked at {ips.Count} device(s): " + string.Join("; ", report) + ".";
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            LastScanReport = "The search timed out.";
         }
         return null;
     }
 
-    private static async Task<bool> ReachableAsync(string ip, CancellationToken ct)
+    /// <summary>Scans one IP for the Wireless-debugging port and connects. Returns the endpoint or null.</summary>
+    public async Task<string?> FindPhoneAtAsync(string ip, CancellationToken ct, List<string>? report = null)
     {
-        for (int i = 0; i < 2; i++)
+        var ports = await OpenPortsAsync(ip, 5555, 5555, ct);
+        ports.AddRange(await OpenPortsAsync(ip, 32768, 61000, ct));
+        report?.Add($"{ip} ({ports.Count} open port(s))");
+        foreach (var port in ports.Take(8))
         {
-            ct.ThrowIfCancellationRequested();
-            try
-            {
-                using var ping = new Ping();
-                if ((await ping.SendPingAsync(ip, 600)).Status == IPStatus.Success) return true;
-            }
-            catch { }
+            var endpoint = $"{ip}:{port}";
+            if (await ConnectAsync(endpoint)) { SavedDevices.Replace(endpoint); return endpoint; }
         }
-        return false;
+        return null;
     }
 
-    private static async Task<List<string>> HotspotClientsAsync(CancellationToken ct)
+    private static async Task<bool> LooksLikeComputerAsync(string ip, CancellationToken ct)
     {
-        // Ping everything once so Windows learns who is on the hotspot, then read the ARP table.
+        var tests = BusyPorts.Select(async port =>
+        {
+            try
+            {
+                using var client = new TcpClient();
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(400);
+                await client.ConnectAsync(ip, port, timeout.Token);
+                return true;
+            }
+            catch { return false; }
+        });
+        return (await Task.WhenAll(tests)).Any(x => x);
+    }
+
+    /// <summary>Other devices on every normal network this PC is on (not VPNs).</summary>
+    private static async Task<List<string>> NeighborsAsync(CancellationToken ct)
+    {
+        var found = new List<string>();
+        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (nic.OperationalStatus != OperationalStatus.Up) continue;
+            if (nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel or NetworkInterfaceType.Ppp) continue;
+            if (Regex.IsMatch(nic.Description, "VPN|TAP|Wintun|WireGuard|vEthernet|VMware|VirtualBox|Bluetooth", RegexOptions.IgnoreCase)) continue;
+            foreach (var ua in nic.GetIPProperties().UnicastAddresses)
+            {
+                if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                var o = ua.Address.GetAddressBytes();
+                if (o[0] == 169) continue; // no real address
+                found.AddRange(await NeighborsOnAsync(ua.Address.ToString(), o, ct));
+            }
+        }
+        return found.Distinct().ToList();
+    }
+
+    private static async Task<List<string>> NeighborsOnAsync(string localIp, byte[] o, CancellationToken ct)
+    {
+        var prefix = $"{o[0]}.{o[1]}.{o[2]}.";
+        // Ping everything once so Windows learns who is there, then read the ARP table.
         using var gate = new SemaphoreSlim(64);
-        await Task.WhenAll(Enumerable.Range(2, 253).Select(async i =>
+        await Task.WhenAll(Enumerable.Range(1, 254).Select(async i =>
         {
             await gate.WaitAsync(ct);
-            try { using var ping = new Ping(); await ping.SendPingAsync($"192.168.137.{i}", 300); }
+            try { using var ping = new Ping(); await ping.SendPingAsync(prefix + i, 300); }
             catch { }
             finally { gate.Release(); }
         }));
 
-        var psi = new ProcessStartInfo("arp", $"-a -N {HotspotGateway}")
+        var psi = new ProcessStartInfo("arp", $"-a -N {localIp}")
         { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
         using var p = Process.Start(psi)!;
         var text = await p.StandardOutput.ReadToEndAsync(ct);
-        return Regex.Matches(text, @"(192\.168\.137\.\d+)\s+([0-9a-f]{2}-){5}[0-9a-f]{2}\s+dynamic", RegexOptions.IgnoreCase)
+        return Regex.Matches(text, @"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-f]{2}-){5}[0-9a-f]{2}\s+dynamic", RegexOptions.IgnoreCase)
             .Select(m => m.Groups[1].Value)
-            .Where(ip => ip != HotspotGateway && !ip.EndsWith(".255"))
+            .Where(ip => ip.StartsWith(prefix) && ip != localIp && !ip.EndsWith(".255"))
             .Distinct().ToList();
     }
 

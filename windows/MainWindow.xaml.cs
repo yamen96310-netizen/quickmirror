@@ -139,7 +139,7 @@ public partial class MainWindow : Window
             await UpdateListAsync(true);
         }
         Status(_devices.Count == 0
-            ? "No phone found. Turn on Wireless debugging on the phone (same Wi-Fi), or plug in USB."
+            ? "No phone found. " + _adb.LastScanReport + " Make sure Wireless debugging is ON on the phone (same Wi-Fi), or use Connect by IP, or plug in USB."
             : $"Found {_devices.Count} device(s).");
         RefreshBtn.IsEnabled = true;
     }
@@ -209,6 +209,53 @@ public partial class MainWindow : Window
                 ? "Trusted, but the phone refused the permission. On Xiaomi: Developer options > turn on \"USB debugging (Security settings)\", then click Trust phone again."
                 : "Trusted, but the permission failed: " + g);
         await UpdateListAsync(true);
+    }
+
+    private async void ConnectIp_Click(object sender, RoutedEventArgs e)
+    {
+        var text = AskText("Connect by IP", "Phone IP (shown in the QuickMirror phone app), or IP:port from Wireless debugging:")?.Trim();
+        if (string.IsNullOrEmpty(text)) return;
+        if (!System.Text.RegularExpressions.Regex.IsMatch(text, @"^\d{1,3}(\.\d{1,3}){3}(:\d{1,5})?$"))
+        {
+            Status("Enter an address like 192.168.1.20 or 192.168.1.20:41234.");
+            return;
+        }
+        Status("Connecting...");
+        string? endpoint = null;
+        try
+        {
+            if (text.Contains(':'))
+            {
+                if (await _adb.ConnectAsync(text)) { endpoint = text; SavedDevices.Replace(text); }
+            }
+            else endpoint = await _adb.FindPhoneAtAsync(text, _cts.Token);
+        }
+        catch (Exception ex) { Status("Failed: " + ex.Message); return; }
+        await UpdateListAsync(true);
+        Status(endpoint != null
+            ? $"Connected to {endpoint}. Select it and click Trust phone."
+            : "Could not connect. Check the address, that Wireless debugging is ON, and that this PC was paired with the phone (Pair by QR).");
+    }
+
+    private string? AskText(string title, string prompt)
+    {
+        var box = new TextBox { FontSize = 16, Margin = new Thickness(0, 10, 0, 12), Padding = new Thickness(6) };
+        var ok = new Button { Content = "OK", IsDefault = true, Style = (Style)FindResource("AccentButton") };
+        var win = new Window
+        {
+            Title = title, Width = 360, SizeToContent = SizeToContent.Height,
+            ResizeMode = ResizeMode.NoResize, Owner = this,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = (Brush)FindResource("Bg"), Foreground = (Brush)FindResource("Fg"),
+            Content = new StackPanel
+            {
+                Margin = new Thickness(16),
+                Children = { new TextBlock { Text = prompt, TextWrapping = TextWrapping.Wrap }, box, ok }
+            }
+        };
+        ok.Click += (_, _) => win.DialogResult = true;
+        win.Loaded += (_, _) => box.Focus();
+        return win.ShowDialog() == true ? box.Text : null;
     }
 
     private string? AskPin()
