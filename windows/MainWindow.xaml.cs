@@ -19,6 +19,7 @@ public partial class MainWindow : Window
     private readonly CancellationTokenSource _cts = new();
     private string _lastSnapshot = "";
     private readonly Dictionary<string, string> _ids = new();
+    private readonly HashSet<string> _armed = new();   // phones already checked for TCP/IP (hotspot) mode this session
     private int _netGen;
     private readonly HotspotService _hotspot = new();
     private HotspotWindow? _hotspotWin;
@@ -87,6 +88,7 @@ public partial class MainWindow : Window
     {
         foreach (var k in _ids.Keys.Where(k => !list.Any(d => d.Serial == k && d.IsReady)).ToList())
             _ids.Remove(k); // serial gone: never reuse its ID for a different phone
+        _armed.RemoveWhere(k => !list.Any(d => d.Serial == k && d.IsReady));
 
         var trusted = TrustedDevices.Load();
         var result = new List<Device>();
@@ -100,6 +102,8 @@ public partial class MainWindow : Window
             }
             var trustedNow = id != null && trusted.Contains(id);
             result.Add(d with { DeviceId = id, Trusted = trustedNow });
+            // Trusted phone seen: make sure it is in TCP/IP mode, so its own hotspot works later without a cable.
+            if (trustedNow && _armed.Add(d.Serial)) _ = ArmAsync(d.Serial);
             // Remember a trusted phone's Wi-Fi address, so it can be found again by a port scan when mDNS fails (e.g. PC VPN).
             if (trustedNow && System.Text.RegularExpressions.Regex.IsMatch(d.Serial, @"^\d+\.\d+\.\d+\.\d+:\d+$")
                 && !SavedDevices.Load().Contains(d.Serial))
@@ -108,13 +112,24 @@ public partial class MainWindow : Window
         return result;
     }
 
+    private async Task ArmAsync(string serial)
+    {
+        try
+        {
+            if (await _adb.ArmTcpAsync(serial))
+                Status("Phone is ready for its own hotspot: turn the hotspot on, join this PC to it, and it connects by itself.");
+            await UpdateListAsync(true);
+        }
+        catch { }
+    }
+
     // PC network changed: the phone needs a few seconds to re-enable Wireless debugging, so retry.
     private async void OnNetworkChanged(object? sender, EventArgs e)
     {
         var gen = Interlocked.Increment(ref _netGen);
         for (int i = 0; i < 3; i++)
         {
-            try { await Task.Delay(5000, _cts.Token); } catch { return; }
+            try { await Task.Delay(i == 0 ? 2000 : 5000, _cts.Token); } catch { return; }
             if (gen != _netGen) return;
             try { await _adb.RestoreAsync(); } catch { }
             try

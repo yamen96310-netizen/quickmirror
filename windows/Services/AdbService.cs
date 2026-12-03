@@ -73,6 +73,7 @@ public class AdbService
     /// </summary>
     public async Task RestoreAsync()
     {
+        await ConnectGatewayAsync();   // PC joined the phone's own hotspot: the phone is the gateway
         await RunAsync("reconnect offline", 8000);
 
         var endpoints = new HashSet<string>(SavedDevices.Load());
@@ -89,7 +90,21 @@ public class AdbService
     {
         var route = await RunAsync($"-s {serial} shell ip route");
         var m = Regex.Match(route, @"wlan0.*?src (\d+\.\d+\.\d+\.\d+)");
-        if (!m.Success) return null;
+        if (!m.Success)
+        {
+            // No Wi-Fi client address: the phone may be hosting a hotspot that this PC joined.
+            // Switch to TCP/IP mode over the cable, then connect to the PC's gateway (= the phone).
+            if (GatewayCandidates().Count == 0) return null;
+            await RunAsync($"-s {serial} tcpip 5555");
+            var myId = await GetDeviceIdAsync(serial);
+            for (int i = 0; i < 6; i++)
+            {
+                await Task.Delay(1000);
+                var ep = await ConnectGatewayAsync();
+                if (ep != null && myId != null && await GetDeviceIdAsync(ep) == myId) return ep;
+            }
+            return null;
+        }
         var endpoint = $"{m.Groups[1].Value}:5555";
         await RunAsync($"-s {serial} tcpip 5555");
         await Task.Delay(1500);
@@ -101,6 +116,101 @@ public class AdbService
 
     public async Task<bool> ConnectAsync(string endpoint)
         => (await RunAsync($"connect {endpoint}", 6000)).Contains("connected");
+
+    // ---------- phone's own hotspot (TCP/IP mode on port 5555) ----------
+    // While a phone hosts a hotspot, Android will not enable Wireless debugging, but adb's classic TCP/IP mode
+    // ("adb tcpip 5555") still listens on every interface, including the hotspot. When this PC joins the hotspot,
+    // the phone is the PC's default gateway, so no scan, pairing or mDNS is needed.
+
+    /// <summary>Default-gateway addresses of this PC's real networks (not VPN/virtual adapters).</summary>
+    public static List<string> GatewayCandidates()
+    {
+        var list = new List<string>();
+        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (nic.OperationalStatus != OperationalStatus.Up) continue;
+            if (nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel or NetworkInterfaceType.Ppp) continue;
+            if (Regex.IsMatch(nic.Description, "VPN|TAP|Wintun|WireGuard|vEthernet|VMware|VirtualBox|Bluetooth", RegexOptions.IgnoreCase)) continue;
+            foreach (var g in nic.GetIPProperties().GatewayAddresses)
+            {
+                var a = g.Address.ToString();
+                if (g.Address.AddressFamily == AddressFamily.InterNetwork && a != "0.0.0.0") list.Add(a);
+            }
+        }
+        return list.Distinct().ToList();
+    }
+
+    private static async Task<bool> PortOpenAsync(string ip, int port, int timeoutMs, CancellationToken ct)
+    {
+        try
+        {
+            using var client = new TcpClient();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(timeoutMs);
+            await client.ConnectAsync(ip, port, timeout.Token);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>Waits until the endpoint shows as "device" or "unauthorized"; returns its last state (null = not listed).</summary>
+    private async Task<string?> WaitStateAsync(string endpoint, int timeoutMs)
+    {
+        string? state = null;
+        var end = Environment.TickCount64 + timeoutMs;
+        do
+        {
+            state = (await ListDevicesAsync()).FirstOrDefault(d => d.Serial == endpoint)?.State;
+            if (state is "device" or "unauthorized") return state;
+            await Task.Delay(300);
+        } while (Environment.TickCount64 < end);
+        return state;
+    }
+
+    /// <summary>
+    /// Tries the PC's default gateway on port 5555 (fast: a closed port is skipped in under a second).
+    /// Returns the endpoint of a phone that answered, or null.
+    /// </summary>
+    public async Task<string?> ConnectGatewayAsync(CancellationToken ct = default)
+    {
+        foreach (var gw in GatewayCandidates())
+        {
+            if (!await PortOpenAsync(gw, 5555, 800, ct)) continue;
+            var ep = gw + ":5555";
+            if (!await ConnectAsync(ep)) continue;
+            var state = await WaitStateAsync(ep, 3000);
+            if (state == "device") { SavedDevices.Replace(ep); return ep; }
+            if (state == "unauthorized") return ep;   // the phone shows "Allow USB debugging?": the window tells the user
+            await RunAsync($"disconnect {ep}", 3000);
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Puts a trusted phone into TCP/IP mode (port 5555) so it can be reached through its own hotspot later.
+    /// Works over USB or over Wi-Fi (no cable needed once the phone is paired). It resets when the phone reboots,
+    /// so this is repeated the next time the phone is seen. Returns true if the phone was switched just now.
+    /// </summary>
+    public async Task<bool> ArmTcpAsync(string serial)
+    {
+        var port = LastLine(await RunArgsAsync(new[] { "-s", serial, "shell", "getprop", "service.adb.tcp.port" }, 6000));
+        if (port == "5555") return false;
+        var res = await RunArgsAsync(new[] { "-s", serial, "tcpip", "5555" }, 8000);
+        if (!res.Contains("restarting in TCP mode")) return false;
+
+        // Over Wi-Fi the connection drops while adbd restarts: reconnect on the new port.
+        var m = Regex.Match(serial, @"^(\d+\.\d+\.\d+\.\d+):\d+$");
+        if (m.Success)
+        {
+            var ep = m.Groups[1].Value + ":5555";
+            for (int i = 0; i < 8; i++)
+            {
+                await Task.Delay(1000);
+                if (await ConnectAsync(ep) && await WaitStateAsync(ep, 2000) == "device") { SavedDevices.Replace(ep); break; }
+            }
+        }
+        return true;
+    }
 
     public async Task<string?> PairByQrAsync(string name, string password, CancellationToken ct)
     {
